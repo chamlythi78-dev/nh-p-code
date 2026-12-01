@@ -5,3 +5,4 @@ numpy==1.26.4
 playwright==1.48.0
 rapidocr-onnxruntime==1.3.25
 psycopg[binary]==3.2.3
+cryptg
