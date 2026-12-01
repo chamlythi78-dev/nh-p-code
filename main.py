@@ -46,7 +46,7 @@ logger = logging.getLogger("CodeScannerBotPG")
 
 
 # ==============================================================================
-# LỚP LƯU TRỮ POSTGRESQL (CÓ FALLBACK SQLITE NẾU CHƯA CÓ DATABASE_URL)
+# LỚP LƯU TRỮ POSTGRESQL (CỘNG DỒN TÀI KHOẢN, KHÔNG MẤT DỮ LIỆU KHI SỬA CODE)
 # ==============================================================================
 class PostgresStore:
     def __init__(self, database_url: str):
@@ -206,34 +206,60 @@ class PostgresStore:
                 )
                 conn.commit()
 
-    def replace_accounts_sync(self, accounts: List[str]) -> List[str]:
-        cleaned: List[str] = []
-        seen = set()
-        for acc in accounts:
-            item = acc.strip()
-            if item and item not in seen:
-                seen.add(item)
-                cleaned.append(item)
+    def append_accounts_sync(self, new_accounts: List[str]) -> Tuple[List[str], List[str]]:
+        """
+        Thêm tài khoản mới vào cuối danh sách hiện có mà KHÔNG xóa các tài khoản đã đăng ký trước đó.
+        Trả về: (danh_sach_them_moi, toan_bo_danh_sach_hien_tai)
+        """
+        existing = self.load_accounts_sync()
+        existing_set = set(existing)
+        added: List[str] = []
 
+        for acc in new_accounts:
+            item = acc.strip()
+            if item and item not in existing_set:
+                existing_set.add(item)
+                added.append(item)
+
+        if not added:
+            return [], existing
+
+        start_order = len(existing)
+        if self.use_pg:
+            with self._connect_pg() as conn:
+                with conn.cursor() as cur:
+                    for offset, acc in enumerate(added):
+                        cur.execute(
+                            """
+                            INSERT INTO code_accounts (account_name, sort_order)
+                            VALUES (%s, %s)
+                            ON CONFLICT (account_name) DO NOTHING;
+                            """,
+                            (acc, start_order + offset),
+                        )
+        else:
+            with self._connect_sqlite() as conn:
+                for offset, acc in enumerate(added):
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO code_accounts (account_name, sort_order)
+                        VALUES (?, ?)
+                        """,
+                        (acc, start_order + offset),
+                    )
+                conn.commit()
+
+        return added, self.load_accounts_sync()
+
+    def clear_accounts_sync(self) -> None:
         if self.use_pg:
             with self._connect_pg() as conn:
                 with conn.cursor() as cur:
                     cur.execute("DELETE FROM code_accounts;")
-                    for idx, acc in enumerate(cleaned):
-                        cur.execute(
-                            "INSERT INTO code_accounts (account_name, sort_order) VALUES (%s, %s);",
-                            (acc, idx),
-                        )
         else:
             with self._connect_sqlite() as conn:
                 conn.execute("DELETE FROM code_accounts")
-                for idx, acc in enumerate(cleaned):
-                    conn.execute(
-                        "INSERT INTO code_accounts (account_name, sort_order) VALUES (?, ?)",
-                        (acc, idx),
-                    )
                 conn.commit()
-        return cleaned
 
     def load_accounts_sync(self) -> List[str]:
         if self.use_pg:
@@ -280,9 +306,13 @@ class PostgresStore:
         async with self._lock:
             await asyncio.to_thread(self.save_session_string_sync, session_string)
 
-    async def replace_accounts(self, accounts: List[str]) -> List[str]:
+    async def append_accounts(self, new_accounts: List[str]) -> Tuple[List[str], List[str]]:
         async with self._lock:
-            return await asyncio.to_thread(self.replace_accounts_sync, accounts)
+            return await asyncio.to_thread(self.append_accounts_sync, new_accounts)
+
+    async def clear_accounts(self) -> None:
+        async with self._lock:
+            await asyncio.to_thread(self.clear_accounts_sync)
 
     async def load_accounts(self) -> List[str]:
         return await asyncio.to_thread(self.load_accounts_sync)
@@ -307,7 +337,6 @@ def _ocr_frames(frames: List[np.ndarray]) -> Tuple[List[str], List[str]]:
         if frame is None or frame.size == 0:
             continue
         h, w = frame.shape[:2]
-        # Quét toàn khung hình + vùng nửa dưới (nơi thường xếp cột code)
         regions = [
             frame,
             frame[int(h * 0.30) : h, 0:w],
@@ -376,9 +405,6 @@ def extract_codes_from_video(video_path: str) -> Tuple[List[str], List[str]]:
 
 
 def parse_candidate_codes(texts: List[str]) -> List[str]:
-    """
-    Lọc các chuỗi khả nghi là mã code (chấp nhận cả mã chữ+số, toàn chữ hoặc toàn số).
-    """
     ignore_words = {
         "8KBET",
         "NHAPCODE",
@@ -407,8 +433,7 @@ def parse_candidate_codes(texts: List[str]) -> List[str]:
         for tok in tokens:
             cleaned = re.sub(r"[^A-Za-z0-9]", "", tok)
             if 4 <= len(cleaned) <= 24:
-                upper_check = cleaned.upper()
-                if upper_check in ignore_words:
+                if cleaned.upper() in ignore_words:
                     continue
                 if cleaned not in seen:
                     seen.add(cleaned)
@@ -548,7 +573,7 @@ class CodeWebPool:
 
 
 # ==============================================================================
-# ĐIỀU PHỐI BOT CHÍNH + TELETHON USERBOT (VIDEO + HÌNH ẢNH + FILE)
+# ĐIỀU PHỐI BOT CHÍNH + TELETHON USERBOT
 # ==============================================================================
 class AutomationCoordinator:
     def __init__(self, bot_app: Application):
@@ -704,11 +729,14 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
                     "🔐 Đăng ký / Đổi API & Nick Tele", callback_data="setup_tele"
                 ),
                 InlineKeyboardButton(
-                    "👤 Đăng ký TK nhập code", callback_data="reg_accounts"
+                    "➕ Đăng ký thêm TK nhập code", callback_data="reg_accounts"
                 ),
             ],
             [
                 InlineKeyboardButton("📋 Xem danh sách TK", callback_data="list_accounts"),
+                InlineKeyboardButton("🗑️ Xóa toàn bộ TK", callback_data="clear_accounts"),
+            ],
+            [
                 InlineKeyboardButton("🌐 Mở sẵn 6 tab web", callback_data="open_tabs"),
             ],
         ]
@@ -742,43 +770,72 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update):
-        return
     query = update.callback_query
-    await query.answer()
-    coord: AutomationCoordinator = context.bot_data["coord"]
-    data = query.data
+    if not query:
+        return
+    try:
+        await query.answer()
+    except Exception as exc:
+        logger.warning("query.answer lỗi: %s", exc)
 
-    if data == "setup_tele":
-        coord.login_state["step"] = "wait_api_id"
-        await query.message.reply_text(
-            "Bước 1/3: Nhập **api_id** của nick Telegram (chỉ gồm chữ số, lấy tại my.telegram.org):",
-            parse_mode="Markdown",
-        )
-
-    elif data == "reg_accounts":
-        coord.login_state["step"] = "wait_accounts"
-        await query.message.reply_text(
-            "Gửi danh sách tài khoản để chờ nhập code, **mỗi dòng là 1 tài khoản** "
-            "(ví dụ:\n`bolatienphong`\n`taikhoan02`\n`taikhoan03`)\n\n"
-            "Danh sách sẽ lưu vào PostgreSQL để không bị mất khi sửa code.",
-            parse_mode="Markdown",
-        )
-
-    elif data == "list_accounts":
-        accs = await store.load_accounts()
-        if not accs:
-            await query.message.reply_text("Chưa có tài khoản nào được đăng ký.")
-        else:
-            body = "\n".join(f"{i + 1}. {a}" for i, a in enumerate(accs))
+    user = update.effective_user
+    if not user or user.id != ADMIN_ID:
+        uid = user.id if user else None
+        logger.warning("Từ chối callback từ user_id=%s (ADMIN_ID=%s)", uid, ADMIN_ID)
+        if query.message:
             await query.message.reply_text(
-                f"📋 Danh sách TK chờ nhập code ({len(accs)}):\n{body}"
+                f"⛔ Tài khoản của bạn (ID: {uid}) chưa khớp ADMIN_ID ({ADMIN_ID})."
+            )
+        return
+
+    coord: Optional[AutomationCoordinator] = context.bot_data.get("coord")
+    if not coord:
+        if query.message:
+            await query.message.reply_text("⚠️ Bot chưa khởi tạo xong. Hãy gõ /start rồi bấm lại.")
+        return
+
+    data = query.data
+    try:
+        if data == "setup_tele":
+            coord.login_state["step"] = "wait_api_id"
+            await query.message.reply_text(
+                "Bước 1/3: Nhập api_id của nick Telegram (chỉ gồm chữ số, lấy tại my.telegram.org):"
             )
 
-    elif data == "open_tabs":
-        await query.message.reply_text(f"Đang mở sẵn {NUM_TABS} tab tới {TARGET_URL}...")
-        await coord.web_pool.ensure_ready_pages(NUM_TABS)
-        await query.message.reply_text(f"✅ Đã mở sẵn {NUM_TABS} tab.")
+        elif data == "reg_accounts":
+            coord.login_state["step"] = "wait_accounts"
+            existing_count = len(await store.load_accounts())
+            await query.message.reply_text(
+                f"Hiện đang có {existing_count} tài khoản đã lưu.\n"
+                "Gửi thêm danh sách tài khoản mới để nối tiếp vào danh sách (mỗi dòng 1 tài khoản, "
+                "không làm mất các tài khoản đã đăng ký trước đó):"
+            )
+
+        elif data == "list_accounts":
+            accs = await store.load_accounts()
+            if not accs:
+                await query.message.reply_text("Chưa có tài khoản nào được đăng ký.")
+            else:
+                body = "\n".join(f"{i + 1}. {a}" for i, a in enumerate(accs))
+                await query.message.reply_text(
+                    f"📋 Danh sách TK chờ nhập code ({len(accs)}):\n{body}"
+                )
+
+        elif data == "clear_accounts":
+            await store.clear_accounts()
+            await query.message.reply_text(
+                "🗑️ Đã xóa toàn bộ danh sách tài khoản chờ nhập code.",
+                reply_markup=main_menu_keyboard(),
+            )
+
+        elif data == "open_tabs":
+            await query.message.reply_text(f"Đang mở sẵn {NUM_TABS} tab tới {TARGET_URL}...")
+            await coord.web_pool.ensure_ready_pages(NUM_TABS)
+            await query.message.reply_text(f"✅ Đã mở sẵn {NUM_TABS} tab.")
+    except Exception as exc:
+        logger.exception("Lỗi xử lý callback data=%s", data)
+        if query.message:
+            await query.message.reply_text(f"❌ Lỗi khi xử lý nút bấm: {exc}")
 
 
 async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -791,11 +848,11 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if step == "wait_accounts":
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        saved = await store.replace_accounts(lines)
+        added, all_accs = await store.append_accounts(lines)
         coord.login_state.pop("step", None)
+        added_str = "\n".join(f"• {x}" for x in added) if added else "(Không có TK mới — tất cả đã tồn tại)"
         await update.message.reply_text(
-            f"✅ Đã lưu {len(saved)} tài khoản vào PostgreSQL:\n"
-            + "\n".join(f"• {x}" for x in saved),
+            f"✅ Đã thêm {len(added)} tài khoản mới (tổng hiện có: {len(all_accs)} TK):\n{added_str}",
             reply_markup=main_menu_keyboard(),
         )
         return
@@ -806,9 +863,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         coord.login_state["api_id"] = int(text)
         coord.login_state["step"] = "wait_api_hash"
-        await update.message.reply_text(
-            "Bước 2/3: Nhập **api_hash** của nick Telegram:", parse_mode="Markdown"
-        )
+        await update.message.reply_text("Bước 2/3: Nhập api_hash của nick Telegram:")
         return
 
     if step == "wait_api_hash":
@@ -818,8 +873,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         coord.login_state["api_hash"] = api_hash
         coord.login_state["step"] = "wait_phone"
         await update.message.reply_text(
-            "Bước 3/3: Nhập **số điện thoại** nick Telegram kèm mã quốc gia (ví dụ: `+84912345678`):",
-            parse_mode="Markdown",
+            "Bước 3/3: Nhập số điện thoại nick Telegram kèm mã quốc gia (ví dụ: +84912345678):"
         )
         return
 
@@ -828,16 +882,22 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         api_hash = str(coord.login_state["api_hash"])
         phone = re.sub(r"\s+", "", text)
 
-        client = TelegramClient(StringSession(), api_id, api_hash)
-        await client.connect()
-        sent = await client.send_code_request(phone)
+        try:
+            client = TelegramClient(StringSession(), api_id, api_hash)
+            await client.connect()
+            sent = await client.send_code_request(phone)
+        except Exception as exc:
+            await update.message.reply_text(
+                f"❌ Lỗi gửi OTP cho số {phone}: {exc}\nVui lòng kiểm tra lại api_id/api_hash/SĐT và nhập lại SĐT:"
+            )
+            return
+
         coord.tele_client = client
         coord.login_state["phone"] = phone
         coord.login_state["phone_code_hash"] = sent.phone_code_hash
         coord.login_state["step"] = "wait_otp"
         await update.message.reply_text(
-            "📩 Đã gửi mã OTP tới Telegram/SMS. Hãy nhập **mã OTP** (ví dụ `12345`):",
-            parse_mode="Markdown",
+            "📩 Đã gửi mã OTP tới Telegram/SMS. Hãy nhập mã OTP (ví dụ 12345):"
         )
         return
 
