@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import logging
 import os
 import re
@@ -35,7 +34,6 @@ TARGET_URL = os.getenv("TARGET_URL", "https://code8k8k.vip/")
 NUM_TABS = int(os.getenv("NUM_TABS", "6"))
 HEADLESS_BROWSER = os.getenv("HEADLESS_BROWSER", "false").lower() == "true"
 
-# Ví dụ: postgresql://user:password@host:5432/dbname
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 SQLITE_FALLBACK_PATH = os.path.abspath("./bot_data/fallback_local.db")
 
@@ -57,7 +55,6 @@ class PostgresStore:
         self._lock = asyncio.Lock()
 
     def _connect_pg(self):
-        # Railway/Render thường cấp postgres:// thay vì postgresql://
         url = self.database_url
         if url.startswith("postgres://"):
             url = "postgresql://" + url[len("postgres://") :]
@@ -299,21 +296,55 @@ store = PostgresStore(DATABASE_URL)
 
 
 # ==============================================================================
-# QUÉT VIDEO NHANH & TRÍCH XUẤT CODE
+# QUÉT CẢ VIDEO VÀ HÌNH ẢNH NHANH & TRÍCH XUẤT CODE
 # ==============================================================================
 ocr_engine = RapidOCR()
 
 
-def extract_codes_from_video(video_path: str) -> List[str]:
+def _ocr_frames(frames: List[np.ndarray]) -> Tuple[List[str], List[str]]:
+    raw_lines: List[str] = []
+    for frame in frames:
+        if frame is None or frame.size == 0:
+            continue
+        h, w = frame.shape[:2]
+        # Quét toàn khung hình + vùng nửa dưới (nơi thường xếp cột code)
+        regions = [
+            frame,
+            frame[int(h * 0.30) : h, 0:w],
+        ]
+        for reg in regions:
+            if reg is None or reg.size == 0:
+                continue
+            up = cv2.resize(reg, None, fx=1.6, fy=1.6, interpolation=cv2.INTER_CUBIC)
+            result, _ = ocr_engine(up)
+            if result:
+                for item in result:
+                    if len(item) >= 2 and item[1]:
+                        txt = str(item[1]).strip()
+                        if txt:
+                            raw_lines.append(txt)
+
+    codes = parse_candidate_codes(raw_lines)
+    return codes, raw_lines
+
+
+def extract_codes_from_image(image_path: str) -> Tuple[List[str], List[str]]:
+    img = cv2.imread(image_path)
+    if img is None:
+        return [], []
+    return _ocr_frames([img])
+
+
+def extract_codes_from_video(video_path: str) -> Tuple[List[str], List[str]]:
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        return []
+        return [], []
 
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     frames_to_scan: List[np.ndarray] = []
 
     if total_frames > 0:
-        ratios = [0.75, 0.88, 0.95, 0.99]
+        ratios = [0.25, 0.50, 0.75, 0.88, 0.95, 0.99]
         indices = sorted(
             {min(total_frames - 1, max(0, int(total_frames * r))) for r in ratios}
         )
@@ -328,43 +359,33 @@ def extract_codes_from_video(video_path: str) -> List[str]:
             if not ok or frame is None:
                 break
             frames_to_scan.append(frame)
-        if len(frames_to_scan) > 4:
+        if len(frames_to_scan) > 6:
             frames_to_scan = [
-                frames_to_scan[int(len(frames_to_scan) * 0.75)],
-                frames_to_scan[int(len(frames_to_scan) * 0.9)],
+                frames_to_scan[int(len(frames_to_scan) * 0.3)],
+                frames_to_scan[int(len(frames_to_scan) * 0.6)],
+                frames_to_scan[int(len(frames_to_scan) * 0.8)],
+                frames_to_scan[int(len(frames_to_scan) * 0.92)],
                 frames_to_scan[-2],
                 frames_to_scan[-1],
             ]
 
     cap.release()
     if not frames_to_scan:
-        return []
-
-    raw_texts: List[str] = []
-    for frame in frames_to_scan:
-        h, w = frame.shape[:2]
-        rois = [
-            frame[int(h * 0.35) : h, 0:w],
-            frame,
-        ]
-        for roi in rois:
-            up = cv2.resize(roi, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
-            result, _ = ocr_engine(up)
-            if result:
-                for item in result:
-                    if len(item) >= 2 and item[1]:
-                        raw_texts.append(str(item[1]).strip())
-
-    return parse_candidate_codes(raw_texts)
+        return [], []
+    return _ocr_frames(frames_to_scan)
 
 
 def parse_candidate_codes(texts: List[str]) -> List[str]:
+    """
+    Lọc các chuỗi khả nghi là mã code (chấp nhận cả mã chữ+số, toàn chữ hoặc toàn số).
+    """
     ignore_words = {
         "8KBET",
         "NHAPCODE",
         "KIEMTRACODE",
         "TAIKHOAN",
         "MACODE",
+        "TRANGNHAPCODE",
         "THANG",
         "THATBAI",
         "THANHCONG",
@@ -372,23 +393,26 @@ def parse_candidate_codes(texts: List[str]) -> List[str]:
         "FREE",
         "VIP",
         "WIN",
+        "THIENTUONG",
+        "GIAITRI",
+        "CHOBAN",
+        "THEODOI",
+        "THEM",
     }
     found: List[str] = []
     seen = set()
 
     for line in texts:
-        tokens = re.split(r"[\s,|;/\\]+", line)
+        tokens = re.split(r"[\s,|;/\\:]+", line)
         for tok in tokens:
             cleaned = re.sub(r"[^A-Za-z0-9]", "", tok)
-            if 5 <= len(cleaned) <= 24:
-                if cleaned.upper() in ignore_words:
+            if 4 <= len(cleaned) <= 24:
+                upper_check = cleaned.upper()
+                if upper_check in ignore_words:
                     continue
-                has_alpha = any(c.isalpha() for c in cleaned)
-                has_digit = any(c.isdigit() for c in cleaned)
-                if (has_alpha and has_digit) or len(cleaned) >= 7:
-                    if cleaned not in seen:
-                        seen.add(cleaned)
-                        found.append(cleaned)
+                if cleaned not in seen:
+                    seen.add(cleaned)
+                    found.append(cleaned)
     return found
 
 
@@ -524,7 +548,7 @@ class CodeWebPool:
 
 
 # ==============================================================================
-# ĐIỀU PHỐI BOT CHÍNH + TELETHON USERBOT (STRING SESSION TRONG POSTGRESQL)
+# ĐIỀU PHỐI BOT CHÍNH + TELETHON USERBOT (VIDEO + HÌNH ẢNH + FILE)
 # ==============================================================================
 class AutomationCoordinator:
     def __init__(self, bot_app: Application):
@@ -557,7 +581,6 @@ class AutomationCoordinator:
             self.tele_client = client
             return False, "Cần đăng nhập số điện thoại + OTP cho nick Telegram."
 
-        # Cập nhật StringSession mới nhất vào PostgreSQL
         new_session = client.session.save()
         if new_session and new_session != session_str:
             await store.save_session_string(new_session)
@@ -573,37 +596,66 @@ class AutomationCoordinator:
             self._on_new_group_message, events.NewMessage(chats=TARGET_GROUP)
         )
 
+    def _detect_media_kind(self, msg) -> Optional[str]:
+        if getattr(msg, "photo", None):
+            return "image"
+        if getattr(msg, "video", None):
+            return "video"
+        doc = getattr(msg, "document", None)
+        if doc:
+            mime = (getattr(doc, "mime_type", "") or "").lower()
+            if mime.startswith("image/"):
+                return "image"
+            if mime.startswith("video/"):
+                return "video"
+        return None
+
     async def _on_new_group_message(self, event: events.NewMessage.Event) -> None:
         msg = event.message
-        if not msg or not msg.video:
+        if not msg:
+            return
+
+        kind = self._detect_media_kind(msg)
+        if not kind:
             return
 
         async with self.scan_lock:
             start_ts = time.monotonic()
+            label_vi = "hình ảnh" if kind == "image" else "video"
             await self.notify_admin(
-                f"🎬 Phát hiện video mới trên nhóm {TARGET_GROUP}. Đang tải và quét code..."
+                f"📥 Phát hiện {label_vi} mới trên nhóm {TARGET_GROUP}. Đang tải và quét code..."
             )
 
             with tempfile.TemporaryDirectory() as tmpdir:
-                video_path = await msg.download_media(
-                    file=os.path.join(tmpdir, "video.mp4")
+                ext = ".jpg" if kind == "image" else ".mp4"
+                media_path = await msg.download_media(
+                    file=os.path.join(tmpdir, f"media{ext}")
                 )
-                if not video_path or not os.path.exists(video_path):
-                    await self.notify_admin("⚠️ Không tải được file video từ nhóm Telegram.")
+                if not media_path or not os.path.exists(media_path):
+                    await self.notify_admin(f"⚠️ Không tải được {label_vi} từ nhóm Telegram.")
                     return
 
-                codes = await asyncio.to_thread(extract_codes_from_video, video_path)
+                if kind == "image":
+                    codes, raw_lines = await asyncio.to_thread(
+                        extract_codes_from_image, media_path
+                    )
+                else:
+                    codes, raw_lines = await asyncio.to_thread(
+                        extract_codes_from_video, media_path
+                    )
 
             elapsed = time.monotonic() - start_ts
             if not codes:
+                sample_raw = ", ".join(raw_lines[:10]) if raw_lines else "Không đọc được chữ"
                 await self.notify_admin(
-                    f"❌ Quét xong sau {elapsed:.2f}s nhưng không nhận diện được mã code nào trong video."
+                    f"❌ Quét {label_vi} xong sau {elapsed:.2f}s nhưng không lọc ra code hợp lệ.\n"
+                    f"• Chữ OCR thô: {sample_raw}"
                 )
                 return
 
             code_list_str = "\n".join(f"• {c}" for c in codes)
             await self.notify_admin(
-                f"✅ Phát hiện {len(codes)} code sau {elapsed:.2f}s:\n{code_list_str}\n\n"
+                f"✅ Phát hiện {len(codes)} code từ {label_vi} sau {elapsed:.2f}s:\n{code_list_str}\n\n"
                 f"Đang chuẩn bị tab và nhập code lên {TARGET_URL}..."
             )
 
@@ -676,7 +728,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     accs = await store.load_accounts()
     db_mode = "PostgreSQL" if store.use_pg else "SQLite Fallback"
     text = (
-        f"🤖 **BOT QUÉT VIDEO & NHẬP CODE TỰ ĐỘNG**\n"
+        f"🤖 **BOT QUÉT VIDEO & HÌNH ẢNH TỰ ĐỘNG**\n"
         f"• Lưu trữ dữ liệu: {db_mode}\n"
         f"• Nhóm theo dõi: {TARGET_GROUP}\n"
         f"• Trang nhập code: {TARGET_URL}\n"
