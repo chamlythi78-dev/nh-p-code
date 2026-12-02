@@ -22,22 +22,28 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
-from telethon import TelegramClient, events
-from telethon.errors import AuthKeyDuplicatedError
-from telethon.errors import SessionPasswordNeededError
+from telethon import TelegramClient, events, utils
+from telethon.errors import AuthKeyDuplicatedError, SessionPasswordNeededError, UserAlreadyParticipantError
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
+from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
 
 # ==============================================================================
 # CẤU HÌNH (đặt qua biến môi trường, KHÔNG ghi token vào code)
+# Nhóm theo dõi KHÔNG còn nằm trong code: thêm/sửa/xóa trực tiếp trong bot (nút "Nhóm theo dõi").
 # ==============================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "9220244280"))
-TARGET_GROUP = os.getenv("TARGET_GROUP", "https://t.me/vn8kbet")
 TARGET_URL = os.getenv("TARGET_URL", "https://code8k8k.vip/")
 NUM_TABS = int(os.getenv("NUM_TABS", "12"))
-# Tự chuyển sang chế độ không giao diện (headless) khi chạy trên Linux không có màn hình (server).
-# Muốn ép thủ công thì đặt HEADLESS_BROWSER=true hoặc false.
+
+# Video: bot tải dần từng đoạn xuống đĩa (không giữ video trong RAM), cứ có thêm dữ liệu là
+# chụp khung hình để quét code ngay.
+VIDEO_SAMPLE_SEC = float(os.getenv("VIDEO_SAMPLE_SEC", "0.5"))     # cách nhau bao lâu chụp 1 khung
+VIDEO_IDLE_FRAMES = int(os.getenv("VIDEO_IDLE_FRAMES", "6"))       # đã có code + N khung liên tiếp không ra code mới -> dừng tải
+VIDEO_MIN_GROW = int(os.getenv("VIDEO_MIN_GROW", str(300 * 1024))) # tải thêm ngần này byte mới chụp thêm
+VIDEO_CHUNK = 512 * 1024                                           # kích thước mỗi lần tải (phải là ước của 1MB)
+
 _headless_env = os.getenv("HEADLESS_BROWSER", "").strip().lower()
 if _headless_env in ("true", "false"):
     HEADLESS_BROWSER = _headless_env == "true"
@@ -54,11 +60,14 @@ logging.basicConfig(
 )
 logger = logging.getLogger("CodeScannerBotPG")
 
-# Mẫu code của 8KBet: "8K" + 6 ký tự chữ/số (vd: 8KCFqsx5). OCR hay đọc nhầm 8K thành BK nên cho phép.
-# Nếu sau này code đổi định dạng thì sửa dòng này.
-CODE_REGEX = re.compile(r"[8B][Kk][A-Za-z0-9]{6}")
+# ------------------------------------------------------------------------------
+# ĐỊNH DẠNG CODE: ĐÚNG 8 KÝ TỰ, CHỈ CHỮ + SỐ (phân biệt hoa/thường), KHÔNG dấu/ký tự đặc biệt.
+# Code của 8KBet bắt đầu bằng "8K" + 6 ký tự (vd 8KJyaid0). OCR hay đọc nhầm 8K thành BK/8k nên
+# cho phép khi nhận diện rồi chuẩn hóa về "8K". Nếu sau này đổi định dạng thì sửa 2 dòng dưới.
+# ------------------------------------------------------------------------------
+CODE_FUZZY = re.compile(r"[8B][Kk][A-Za-z0-9]{6}")                                  # dùng cho kết quả OCR
+CODE_EXACT = re.compile(r"(?<![A-Za-z0-9])8[Kk][A-Za-z0-9]{6}(?![A-Za-z0-9])")      # dùng cho tin nhắn chữ
 
-# Từ khóa nhận diện kết quả trên web (chữ thường). Sửa nếu web đổi câu thông báo.
 SUCCESS_KEYWORDS = [
     "thành công", "thanh cong", "success", "chúc mừng", "nhận được", "đã được cộng",
 ]
@@ -68,7 +77,6 @@ FAIL_KEYWORDS = [
     "sai code", "không đúng", "lỗi", "đã hết", "đã nhận rồi", "không đủ",
     "failed", "invalid", "expired", "error",
 ]
-# Lỗi do TÀI KHOẢN (không đốt code, bỏ qua TK này trong đợt này, TK vẫn giữ trong danh sách chờ)
 ACCOUNT_ISSUE_KEYWORDS = [
     "tài khoản không", "tai khoan khong", "tài khoản chưa", "tài khoản đã",
     "tài khoản này", "không tìm thấy tài khoản", "sai tài khoản", "tài khoản sai",
@@ -88,6 +96,20 @@ def classify_result(note: str) -> str:
     if any(k in t for k in SUCCESS_KEYWORDS):
         return "success"
     return "error"
+
+
+def normalize_group_link(text: str) -> Optional[str]:
+    """Chấp nhận: https://t.me/abc, t.me/abc, @abc, abc, https://t.me/+HASH (link mời)."""
+    t = (text or "").strip()
+    if not t:
+        return None
+    if re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{3,}", t):
+        return "https://t.me/" + t.lstrip("@")
+    if re.match(r"^(t\.me|telegram\.me)/", t):
+        return "https://" + t
+    if t.startswith("http://") or t.startswith("https://"):
+        return t
+    return None
 
 
 # ==============================================================================
@@ -148,6 +170,15 @@ class PostgresStore:
                         );
                         """
                     )
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS target_groups (
+                            id SERIAL PRIMARY KEY,
+                            link TEXT UNIQUE NOT NULL,
+                            created_at TIMESTAMPTZ DEFAULT NOW()
+                        );
+                        """
+                    )
         else:
             with self._connect_sqlite() as conn:
                 conn.execute(
@@ -179,8 +210,17 @@ class PostgresStore:
                     )
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS target_groups (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        link TEXT UNIQUE NOT NULL
+                    )
+                    """
+                )
                 conn.commit()
 
+    # ------------------------------ Telegram config ------------------------------
     def get_tele_config_sync(self) -> Optional[Tuple[int, str, str]]:
         if self.use_pg:
             with self._connect_pg() as conn:
@@ -247,6 +287,67 @@ class PostgresStore:
                 )
                 conn.commit()
 
+    # ------------------------------ Nhóm theo dõi ------------------------------
+    def list_groups_sync(self) -> List[Tuple[int, str]]:
+        if self.use_pg:
+            with self._connect_pg() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT id, link FROM target_groups ORDER BY id ASC;")
+                    return [(int(r[0]), str(r[1])) for r in cur.fetchall()]
+        with self._connect_sqlite() as conn:
+            rows = conn.execute("SELECT id, link FROM target_groups ORDER BY id ASC").fetchall()
+            return [(int(r["id"]), str(r["link"])) for r in rows]
+
+    def add_groups_sync(self, links: List[str]) -> List[str]:
+        existing = {l for _, l in self.list_groups_sync()}
+        added: List[str] = []
+        for link in links:
+            if link and link not in existing:
+                existing.add(link)
+                added.append(link)
+        if not added:
+            return []
+        if self.use_pg:
+            with self._connect_pg() as conn:
+                with conn.cursor() as cur:
+                    for link in added:
+                        cur.execute(
+                            "INSERT INTO target_groups (link) VALUES (%s) ON CONFLICT (link) DO NOTHING;",
+                            (link,),
+                        )
+        else:
+            with self._connect_sqlite() as conn:
+                for link in added:
+                    conn.execute("INSERT OR IGNORE INTO target_groups (link) VALUES (?)", (link,))
+                conn.commit()
+        return added
+
+    def update_group_sync(self, gid: int, link: str) -> bool:
+        """Trả về False nếu link mới trùng với nhóm khác."""
+        for other_id, other_link in self.list_groups_sync():
+            if other_link == link and other_id != gid:
+                return False
+        if self.use_pg:
+            with self._connect_pg() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE target_groups SET link = %s WHERE id = %s;", (link, gid))
+        else:
+            with self._connect_sqlite() as conn:
+                conn.execute("UPDATE target_groups SET link = ? WHERE id = ?", (link, gid))
+                conn.commit()
+        return True
+
+    def remove_group_sync(self, gid: int) -> None:
+        if self.use_pg:
+            with self._connect_pg() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM target_groups WHERE id = %s;", (gid,))
+        else:
+            with self._connect_sqlite() as conn:
+                conn.execute("DELETE FROM target_groups WHERE id = ?", (gid,))
+                conn.commit()
+
+    # ------------------------------ Tài khoản nhập code ------------------------------
     def _next_sort_order_sync(self) -> int:
         if self.use_pg:
             with self._connect_pg() as conn:
@@ -348,6 +449,7 @@ class PostgresStore:
                 )
                 conn.commit()
 
+    # ------------------------------ Bản async ------------------------------
     async def init_db(self) -> None:
         async with self._lock:
             await asyncio.to_thread(self.init_db_sync)
@@ -362,6 +464,21 @@ class PostgresStore:
     async def save_session_string(self, session_string: str) -> None:
         async with self._lock:
             await asyncio.to_thread(self.save_session_string_sync, session_string)
+
+    async def list_groups(self) -> List[Tuple[int, str]]:
+        return await asyncio.to_thread(self.list_groups_sync)
+
+    async def add_groups(self, links: List[str]) -> List[str]:
+        async with self._lock:
+            return await asyncio.to_thread(self.add_groups_sync, links)
+
+    async def update_group(self, gid: int, link: str) -> bool:
+        async with self._lock:
+            return await asyncio.to_thread(self.update_group_sync, gid, link)
+
+    async def remove_group(self, gid: int) -> None:
+        async with self._lock:
+            await asyncio.to_thread(self.remove_group_sync, gid)
 
     async def append_accounts(self, new_accounts: List[str]) -> Tuple[List[str], List[str]]:
         async with self._lock:
@@ -387,7 +504,7 @@ store = PostgresStore(DATABASE_URL)
 
 
 # ==============================================================================
-# QUÉT HÌNH ẢNH & VIDEO, TRÍCH XUẤT CODE
+# OCR: TÌM CODE CHUẨN 8 KÝ TỰ TRONG ẢNH / KHUNG HÌNH VIDEO
 # ==============================================================================
 OCR_WORKERS = 4
 _ocr_pool = ThreadPoolExecutor(OCR_WORKERS)
@@ -400,45 +517,45 @@ def _engine() -> RapidOCR:
     return _tls.e
 
 
-IGNORE_WORDS = {
-    "8KBET", "NHAPCODE", "KIEMTRACODE", "TAIKHOAN", "MACODE", "TRANGNHAPCODE",
-    "THANG", "THATBAI", "THANHCONG", "CODE", "FREE", "VIP", "WIN", "THIENTUONG",
-    "GIAITRI", "CHOBAN", "THEODOI", "THEM", "SIEULIXI", "NGAYVANG", "HANGTHANG",
-}
+def _alnum(s: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "", s or "")
 
 
-def parse_candidate_codes(texts: List[str], allow_fallback: bool = True) -> List[str]:
+def extract_codes(text: str) -> Tuple[List[str], bool]:
     """
-    Ưu tiên tìm đúng mẫu code 8K + 6 ký tự trong từng dòng OCR (đã bỏ khoảng trắng/dấu,
-    nên vẫn bắt được khi OCR tách hoặc dính nhiều code trên một dòng).
-    Nếu không có mẫu nào thì mới dùng cách lọc chung (chỉ khi allow_fallback).
+    Tìm code trong 1 chuỗi OCR: bỏ hết dấu/khoảng trắng/ký tự lạ rồi bắt mẫu 8 ký tự.
+    Trả về (danh_sách_code, chính_xác). 'chính_xác' = chuỗi sau khi làm sạch dài đúng 8 ký tự * số code,
+    tức không dư ký tự lạ (gạch ngang bị đọc thành l/I...).
     """
+    compact = _alnum(text)
+    matches = CODE_FUZZY.findall(compact)
+    codes = ["8K" + m[2:] for m in matches]
+    exact = bool(codes) and len(compact) == 8 * len(codes)
+    return codes, exact
+
+
+def parse_candidate_codes(texts: List[str]) -> List[str]:
+    """Dùng cho dòng OCR thô (fallback)."""
     found: List[str] = []
     seen: Set[str] = set()
-
     for line in texts:
-        compact = re.sub(r"[^A-Za-z0-9]", "", line)
-        for m in CODE_REGEX.finditer(compact):
-            code = "8K" + m.group(0)[2:]
-            if code not in seen:
-                seen.add(code)
-                found.append(code)
+        for c in extract_codes(line)[0]:
+            if c not in seen:
+                seen.add(c)
+                found.append(c)
+    return found
 
-    if found or not allow_fallback:
-        return found
 
+def parse_text_codes(texts: List[str]) -> List[str]:
+    """Dùng cho tin nhắn chữ: chỉ nhận code đứng riêng, đúng 8 ký tự."""
+    found: List[str] = []
+    seen: Set[str] = set()
     for line in texts:
-        for tok in re.split(r"[\s,|;/\\:]+", line):
-            cleaned = re.sub(r"[^A-Za-z0-9]", "", tok)
-            if not (6 <= len(cleaned) <= 24):
-                continue
-            if cleaned.upper() in IGNORE_WORDS:
-                continue
-            if not (re.search(r"[A-Za-z]", cleaned) and re.search(r"\d", cleaned)):
-                continue
-            if cleaned not in seen:
-                seen.add(cleaned)
-                found.append(cleaned)
+        for m in CODE_EXACT.finditer(line):
+            c = "8K" + m.group(0)[2:]
+            if c not in seen:
+                seen.add(c)
+                found.append(c)
     return found
 
 
@@ -457,97 +574,131 @@ def _enhance(img: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(clahe.apply(gray), cv2.COLOR_GRAY2BGR)
 
 
-def _run_ocr(img: np.ndarray, out: List[str]) -> None:
-    if img is None or img.size == 0:
-        return
-    result, _ = _engine()(img, use_cls=False)  # bỏ bước nhận diện góc xoay cho nhanh hơn
-    if result:
-        for item in result:
-            if len(item) >= 2 and item[1]:
-                txt = str(item[1]).strip()
-                if txt:
-                    out.append(txt)
-
-
 def decode_image(data: bytes) -> Optional[np.ndarray]:
     if not data:
         return None
     return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
 
 
-def find_text_boxes(img: np.ndarray) -> List[Tuple[int, int, int, int]]:
-    """Tìm từng dòng chữ vàng (mỗi dòng 1 code). Chỉnh dải màu nếu ảnh khác."""
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, (18, 70, 150), (45, 255, 255))
-    mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 5)))
-    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    W = img.shape[1]
-    boxes: List[Tuple[int, int, int, int]] = []
-    for c in cnts:
-        x, y, w, h = cv2.boundingRect(c)
-        if w >= W * 0.08 and h >= 10 and w / h >= 2.5:
-            boxes.append((x, y, w, h))
-    return sorted(boxes, key=lambda b: b[1])
+def remove_strike(img: np.ndarray) -> np.ndarray:
+    """
+    Code trong ảnh thường bị gạch ngang giữa chữ (gạch cùng màu chữ), làm OCR đọc sai.
+    Tìm các đường ngang dài ở khoảng giữa dòng rồi xóa bằng inpaint.
+    """
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape
+    if h < 12 or w < 40:
+        return img
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(15, int(w * 0.6)), 1))
+    mask = np.zeros_like(gray)
+    for flag in (cv2.THRESH_BINARY, cv2.THRESH_BINARY_INV):
+        _, b = cv2.threshold(gray, 0, 255, flag | cv2.THRESH_OTSU)
+        mask = cv2.bitwise_or(mask, cv2.morphologyEx(b, cv2.MORPH_OPEN, kernel))
+    band = np.zeros_like(mask)
+    band[int(h * 0.25) : int(h * 0.80), :] = 255  # gạch nằm ở giữa dòng, bỏ qua viền trên/dưới
+    mask = cv2.bitwise_and(mask, band)
+    if cv2.countNonZero(mask) == 0:
+        return img
+    mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3)))
+    return cv2.inpaint(img, mask, 2, cv2.INPAINT_TELEA)
 
 
-def ocr_line(img: np.ndarray, box: Tuple[int, int, int, int]) -> str:
-    x, y, w, h = box
-    p = 6
-    crop = img[max(0, y - p) : y + h + p, max(0, x - p) : x + w + p]
-    if crop is None or crop.size == 0:
-        return ""
-    res, _ = _engine()(crop, use_det=False, use_cls=False, use_rec=True)
+def _rec(img: np.ndarray) -> Tuple[str, float]:
+    """Chỉ chạy bước nhận dạng chữ trên 1 ảnh cắt sẵn 1 dòng."""
+    res, _ = _engine()(img, use_det=False, use_cls=False, use_rec=True)
     if not res:
-        return ""
+        return "", 0.0
     r = res[0]
-    return str(r[0] if isinstance(r, (list, tuple)) else r)
+    if isinstance(r, (list, tuple)):
+        text = str(r[0])
+        try:
+            conf = float(r[1]) if len(r) > 1 else 0.5
+        except (TypeError, ValueError):
+            conf = 0.5
+        return text, conf
+    return str(r), 0.5
 
 
-# Quét ảnh theo từng lượt, lượt 1 nhanh nhất để bot nhập code ngay, các lượt sau chỉ bổ sung.
-def ocr_pass_full(img: np.ndarray) -> List[str]:
+def detect_lines(img: np.ndarray) -> Tuple[np.ndarray, List[Tuple[Tuple[int, int, int, int], str]]]:
+    """Dò tất cả dòng chữ trong ảnh (không phụ thuộc màu chữ). Trả về (ảnh đã phóng to, [(box, chữ)])."""
+    up = _upscale(img, min_long=1200, max_factor=3.0)
+    res, _ = _engine()(up, use_cls=False)
+    items: List[Tuple[Tuple[int, int, int, int], str]] = []
+    for it in res or []:
+        try:
+            pts, txt = it[0], str(it[1])
+        except Exception:
+            continue
+        if len(_alnum(txt)) < 6:
+            continue
+        xs = [int(p[0]) for p in pts]
+        ys = [int(p[1]) for p in pts]
+        x0, x1, y0, y1 = max(0, min(xs)), max(xs), max(0, min(ys)), max(ys)
+        if x1 - x0 < 20 or y1 - y0 < 8:
+            continue
+        items.append(((x0, y0, x1 - x0, y1 - y0), txt))
+    return up, items
+
+
+def verify_line(up: np.ndarray, box: Tuple[int, int, int, int], first_text: str) -> List[str]:
+    """
+    Đọc lại 1 dòng bằng nhiều phiên bản ảnh (gốc, đã xóa gạch ngang, tăng tương phản) rồi BỎ PHIẾU.
+    Chỉ trả code đúng 8 ký tự chữ/số.
+    """
+    x, y, w, h = box
+    p = max(4, int(h * 0.2))
+    crop = up[max(0, y - p) : y + h + p, max(0, x - p) : x + w + p]
+    if crop is None or crop.size == 0:
+        return []
+    if crop.shape[0] < 64:
+        f = 64.0 / crop.shape[0]
+        crop = cv2.resize(crop, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
+
+    votes: Dict[str, float] = {}
+
+    def vote(text: str, weight: float) -> None:
+        codes, exact = extract_codes(text)
+        factor = 1.0 if exact else 0.5
+        for c in codes:
+            votes[c] = votes.get(c, 0.0) + weight * factor
+
+    vote(first_text, 1.0)
+    no_strike = remove_strike(crop)
+    for variant in (crop, no_strike, _enhance(no_strike)):
+        try:
+            t, conf = _rec(variant)
+        except Exception:
+            continue
+        vote(t, max(conf, 0.1))
+
+    if not votes:
+        return []
+    k = 1
+    compact_len = len(_alnum(first_text))
+    if compact_len >= 16:
+        k = min(3, compact_len // 8)  # 1 dòng dính nhiều code
+    ranked = sorted(votes.items(), key=lambda kv: kv[1], reverse=True)
+    return [c for c, _ in ranked[:k]]
+
+
+def ocr_fallback(img: np.ndarray) -> List[str]:
+    """Dự phòng khi dò dòng không ra code nào: quét 2 cột bên và bản tăng tương phản."""
     lines: List[str] = []
-    _run_ocr(_upscale(img, min_long=960, max_factor=2.5), lines)
-    return lines
 
+    def run(im: np.ndarray) -> None:
+        if im is None or im.size == 0:
+            return
+        res, _ = _engine()(im, use_cls=False)
+        for item in res or []:
+            if len(item) >= 2 and item[1]:
+                lines.append(str(item[1]).strip())
 
-def ocr_pass_band(img: np.ndarray, top: float, bottom: float) -> List[str]:
-    """Quét 1 dải ngang của ảnh để code ở dải đầu ra sớm, không phải chờ đọc xong cả ảnh."""
-    h = img.shape[0]
-    band = img[int(h * top) : int(h * bottom), :]
-    lines: List[str] = []
-    if band.size:
-        _run_ocr(_upscale(band, min_long=960, max_factor=2.5), lines)
-    return lines
-
-
-def ocr_pass_tiles(img: np.ndarray) -> List[str]:
-    lines: List[str] = []
     w = img.shape[1]
     for reg in (img[:, : int(w * 0.36)], img[:, int(w * 0.64) :]):
         if reg.size:
-            _run_ocr(_upscale(reg, min_long=1000, max_factor=3.0), lines)
-    return lines
-
-
-def ocr_pass_enhanced(img: np.ndarray) -> List[str]:
-    lines: List[str] = []
-    _run_ocr(_enhance(_upscale(img, min_long=1200, max_factor=3.0)), lines)
-    return lines
-
-
-def _ocr_frames(frames: List[np.ndarray]) -> Tuple[List[str], List[str]]:
-    """Video: quét toàn khung hình trước; chỉ quét thêm 2 cột nếu chưa thấy code nào."""
-    raw_lines: List[str] = []
-    for frame in frames:
-        if frame is not None and frame.size:
-            raw_lines.extend(ocr_pass_full(frame))
-    codes = parse_candidate_codes(raw_lines, allow_fallback=False)
-    if not codes:
-        for frame in frames:
-            if frame is not None and frame.size:
-                raw_lines.extend(ocr_pass_tiles(frame))
-        codes = parse_candidate_codes(raw_lines, allow_fallback=False)
-    return codes, raw_lines
+            run(_upscale(reg, min_long=1000, max_factor=3.0))
+    run(_enhance(_upscale(img, min_long=1200, max_factor=3.0)))
+    return parse_candidate_codes(lines)
 
 
 def warm_up_ocr() -> None:
@@ -565,61 +716,46 @@ def warm_up_ocr() -> None:
         logger.exception("Khởi động OCR lỗi")
 
 
-def _read_video_frames(video_path: str, n: int = 6) -> List[np.ndarray]:
-    frames: List[np.ndarray] = []
-    cap = cv2.VideoCapture(video_path)
+def grab_new_frames(path: str, state: dict, final: bool = False) -> List[np.ndarray]:
+    """
+    Chụp các khung hình MỚI từ file video (kể cả file đang tải dở).
+    state lưu vị trí đã chụp tới đâu để lần sau chỉ chụp phần mới; bỏ qua khung gần giống khung trước.
+    Nếu video chưa đủ dữ liệu để mở (moov chưa về) thì trả về rỗng, lần sau thử lại.
+    """
+    cap = cv2.VideoCapture(path)
     if not cap.isOpened():
-        return frames
-
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    if total > 0:
-        ratios = list(np.linspace(0.05, 0.99, n))
-        indices = sorted(
-            {min(total - 1, max(0, int(total * r))) for r in ratios} | {max(0, total - 2)}
-        )
-        for idx in indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ok, frame = cap.read()
-            if ok and frame is not None:
-                frames.append(frame)
-    cap.release()
-
-    if frames:
-        return frames
-
-    # Không seek được thì đọc tuần tự
-    cap = cv2.VideoCapture(video_path)
-    allf: List[np.ndarray] = []
-    while len(allf) < 900:
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            break
-        allf.append(frame)
-    cap.release()
-    if not allf:
+        cap.release()
         return []
-    step = max(1, len(allf) // n)
-    picked = allf[::step][:n]
-    if allf[-1] is not picked[-1]:
-        picked.append(allf[-1])
-    return picked
-
-
-def extract_codes_from_video(video_path: str) -> Tuple[List[str], List[str]]:
-    frames = _read_video_frames(video_path)
-    if not frames:
-        return [], []
-
-    # Bỏ các khung gần giống nhau để quét nhanh hơn
-    unique: List[np.ndarray] = []
-    last_small = None
-    for f in frames:
-        small = cv2.resize(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), (64, 64))
-        if last_small is not None and float(cv2.absdiff(small, last_small).mean()) < 3.0:
-            continue
-        unique.append(f)
-        last_small = small
-    return _ocr_frames(unique)
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        if fps <= 1 or fps > 120:
+            fps = 25.0
+        step = max(1, int(round(fps * VIDEO_SAMPLE_SEC)))
+        start = int(state.get("pos", 0))
+        if final:
+            start = max(0, start - int(fps))  # khung cuối lần trước có thể mới tải dở, quét lại ~1 giây
+        idx = 0
+        if start > 0:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+            idx = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
+        frames: List[np.ndarray] = []
+        last_small = state.get("gray")
+        while True:
+            if not cap.grab():
+                break
+            if idx % step == 0:
+                ok, fr = cap.retrieve()
+                if ok and fr is not None and fr.size:
+                    small = cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (64, 64))
+                    if last_small is None or float(cv2.absdiff(small, last_small).mean()) >= 3.0:
+                        frames.append(fr)
+                        last_small = small
+            idx += 1
+        state["pos"] = idx
+        state["gray"] = last_small
+        return frames
+    finally:
+        cap.release()
 
 
 # ==============================================================================
@@ -772,16 +908,15 @@ class AutomationCoordinator:
         self.web_pool = CodeWebPool(TARGET_URL, num_tabs=NUM_TABS, headless=HEADLESS_BROWSER)
         self.tele_client: Optional[TelegramClient] = None
         self.login_state: Dict[str, object] = {}
-        self.ocr_lock = asyncio.Lock()      # OCR dự phòng chạy lần lượt
-        self.code_q: asyncio.Queue = asyncio.Queue()  # hàng đợi code chung cho các tab
-        self.queued_codes: Set[str] = set()           # code đang nằm trong hàng đợi
+        self.code_q: asyncio.Queue = asyncio.Queue()
+        self.queued_codes: Set[str] = set()
         self.session_running = False
-        self.active_scans = 0                         # số ảnh/video đang quét (có thể còn đẻ thêm code)
-        self.fresh_pending = 0                        # số code mới thêm vào mà chưa được đợt nào nhận
-        self.used_codes: Set[str] = set()   # code đã thử, không nhập lại
+        self.active_scans = 0
+        self.fresh_pending = 0
+        self.used_codes: Set[str] = set()
         self.listening = False
-        self.group_entity = None
-        self.seen_msg_ids: Set[int] = set()  # tránh quét 1 tin 2 lần (sự kiện + dò dự phòng)
+        self.group_entities: Dict[int, object] = {}       # peer_id -> entity của các nhóm đang theo dõi
+        self.seen_msg_ids: Set[Tuple[int, int]] = set()   # (chat_id, msg_id) đã xử lý
         self._poll_task: Optional[asyncio.Task] = None
         self._bg_tasks: Set[asyncio.Task] = set()
 
@@ -797,7 +932,6 @@ class AutomationCoordinator:
             logger.error("Không gửi được tin nhắn về admin: %s", exc)
 
     async def warm_up_tabs(self) -> None:
-        """Mở sẵn N tab ngay khi bot khởi động."""
         try:
             await self.web_pool.start()
             await self.notify_admin(
@@ -828,7 +962,7 @@ class AutomationCoordinator:
             and self.tele_client.is_connected()
             and await self.tele_client.is_user_authorized()
         ):
-            return True, f"Userbot đang theo dõi nhóm {TARGET_GROUP}."
+            return True, f"Userbot đang theo dõi {len(self.group_entities)} nhóm."
 
         if self.tele_client:
             try:
@@ -842,7 +976,7 @@ class AutomationCoordinator:
         try:
             await client.connect()
         except AuthKeyDuplicatedError:
-            await store.save_session_string("")  # xoá session đã bị Telegram huỷ
+            await store.save_session_string("")
             try:
                 await client.disconnect()
             except Exception:
@@ -861,54 +995,88 @@ class AutomationCoordinator:
             await store.save_session_string(new_session)
 
         self.tele_client = client
-        return await self._attach_group_listener(client)
+        return await self.refresh_groups()
 
-    async def _attach_group_listener(self, client: TelegramClient) -> Tuple[bool, str]:
+    async def _resolve_group(self, client: TelegramClient, link: str):
+        """Lấy entity của nhóm từ link t.me/..., @username hoặc link mời t.me/+xxxx."""
+        m = re.search(r"(?:t\.me|telegram\.me)/(?:joinchat/|\+)([A-Za-z0-9_-]+)", link)
+        if m:
+            h = m.group(1)
+            try:
+                upd = await client(ImportChatInviteRequest(h))
+                return upd.chats[0]
+            except UserAlreadyParticipantError:
+                info = await client(CheckChatInviteRequest(h))
+                return info.chat
+        entity = await client.get_entity(link)
         try:
-            entity = await client.get_entity(TARGET_GROUP)
+            await client(JoinChannelRequest(entity))  # đã ở trong nhóm thì không có tác dụng
         except Exception as exc:
-            logger.exception("Không tìm thấy nhóm")
-            return False, f"Không tìm thấy nhóm {TARGET_GROUP}: {exc}"
+            logger.info("Bỏ qua bước tham gia nhóm %s: %s", link, exc)
+        return entity
 
-        # Nick phải là thành viên mới nhận được tin mới. Nếu đã ở trong nhóm thì bước này không có tác dụng.
-        try:
-            await client(JoinChannelRequest(entity))
-        except Exception as exc:
-            logger.info("Bỏ qua bước tham gia nhóm: %s", exc)
+    async def refresh_groups(self) -> Tuple[bool, str]:
+        """Đọc danh sách nhóm từ DB và (gắn lại) bộ theo dõi. Gọi lại mỗi khi thêm/sửa/xóa nhóm."""
+        client = self.tele_client
+        if not client or not client.is_connected() or not await client.is_user_authorized():
+            return False, "Nick Telegram chưa đăng nhập, nhóm sẽ được theo dõi sau khi đăng nhập."
 
         client.remove_event_handler(self._on_new_group_message)
-        client.add_event_handler(self._on_new_group_message, events.NewMessage(chats=entity))
-        self.group_entity = entity
+        groups = await store.list_groups()
+        if not groups:
+            self.group_entities = {}
+            self.listening = False
+            return False, "Chưa có nhóm theo dõi nào. Bấm «👥 Nhóm theo dõi» để thêm."
 
-        # Ghi nhận các tin cũ để không quét lại, rồi bật bộ dò dự phòng (đề phòng sự kiện tin mới không về)
-        try:
-            for m in await client.get_messages(entity, limit=10):
-                self.seen_msg_ids.add(m.id)
-        except Exception as exc:
-            logger.warning("Không đọc được tin cũ của nhóm: %s", exc)
+        entities: Dict[int, object] = {}
+        lines: List[str] = []
+        for _gid, link in groups:
+            try:
+                ent = await self._resolve_group(client, link)
+            except Exception as exc:
+                logger.exception("Không tìm thấy nhóm %s", link)
+                lines.append(f"❌ {link}: {exc}")
+                continue
+            entities[utils.get_peer_id(ent)] = ent
+            lines.append(f"✅ {getattr(ent, 'title', None) or link}")
+
+        self.group_entities = entities
+        if not entities:
+            self.listening = False
+            return False, "Không gắn được nhóm nào:\n" + "\n".join(lines)
+
+        client.add_event_handler(self._on_new_group_message, events.NewMessage(chats=list(entities.values())))
+
+        # Ghi nhận tin cũ để không quét lại
+        for pid, ent in entities.items():
+            try:
+                for m in await client.get_messages(ent, limit=10):
+                    self.seen_msg_ids.add((pid, m.id))
+            except Exception as exc:
+                logger.warning("Không đọc được tin cũ của nhóm: %s", exc)
         if self._poll_task is None or self._poll_task.done():
             self._poll_task = asyncio.create_task(self._poll_group_loop())
 
         self.listening = True
-        title = getattr(entity, "title", None) or TARGET_GROUP
-        return True, f"Đang theo dõi nhóm «{title}»."
+        return True, "Đang theo dõi:\n" + "\n".join(lines)
 
     async def _poll_group_loop(self) -> None:
-        """Cứ 3 giây hỏi lại nhóm xem có tin mới chưa; bổ sung cho bộ nghe sự kiện."""
+        """Cứ 3 giây hỏi lại các nhóm xem có tin mới chưa; bổ sung cho bộ nghe sự kiện."""
         while True:
             await asyncio.sleep(3)
-            client, entity = self.tele_client, self.group_entity
-            if not client or not entity or not client.is_connected():
+            client = self.tele_client
+            if not client or not client.is_connected():
                 continue
-            try:
-                msgs = await client.get_messages(entity, limit=8)
-            except Exception as exc:
-                logger.warning("Dò tin nhóm lỗi: %s", exc)
-                continue
-            for m in sorted(msgs, key=lambda x: x.id):
-                if m.id not in self.seen_msg_ids:
-                    logger.info("Dò dự phòng thấy tin mới id=%s", m.id)
-                    self.spawn(self._safe_process(m))
+            for pid, ent in list(self.group_entities.items()):
+                try:
+                    msgs = await client.get_messages(ent, limit=8)
+                except Exception as exc:
+                    logger.warning("Dò tin nhóm lỗi: %s", exc)
+                    continue
+                for m in sorted(msgs, key=lambda x: x.id):
+                    if (pid, m.id) not in self.seen_msg_ids:
+                        logger.info("Dò dự phòng thấy tin mới id=%s", m.id)
+                        self.spawn(self._safe_process(m))
 
     async def _safe_process(self, msg) -> None:
         try:
@@ -937,13 +1105,14 @@ class AutomationCoordinator:
     async def _process_message(self, msg) -> None:
         if not msg:
             return
-        if msg.id in self.seen_msg_ids:
+        key = (msg.chat_id, msg.id)
+        if key in self.seen_msg_ids:
             return
-        self.seen_msg_ids.add(msg.id)
+        self.seen_msg_ids.add(key)
         start_ts = time.monotonic()
         kind = self._detect_media_kind(msg)
         text = (getattr(msg, "raw_text", "") or "").strip()
-        text_codes = parse_candidate_codes(text.splitlines(), allow_fallback=False) if text else []
+        text_codes = parse_text_codes(text.splitlines()) if text else []
         logger.info("Tin mới trong nhóm: id=%s media=%s code_trong_chu=%d", msg.id, kind, len(text_codes))
 
         if not kind and not text_codes:
@@ -955,23 +1124,162 @@ class AutomationCoordinator:
             return
 
         label_vi = "hình ảnh" if kind == "image" else "video"
-        self.spawn(self.notify_admin(f"📥 Phát hiện {label_vi} mới trong nhóm, đang tải và quét code..."))
+        self.spawn(self.notify_admin(f"📥 Phát hiện {label_vi} mới trong nhóm, đang quét code..."))
 
         if kind == "image":
-            data = await msg.download_media(file=bytes)  # tải thẳng vào RAM, không ghi đĩa
+            data = await msg.download_media(file=bytes)  # tải thẳng vào RAM, ảnh nhỏ nên không đáng kể
             logger.info("Tải ảnh xong sau %.2fs", time.monotonic() - start_ts)
             if not data:
                 self.spawn(self.notify_admin("⚠️ Không tải được hình ảnh từ nhóm Telegram."))
                 return
             await self.scan_image_bytes(data, start_ts)
         else:
+            await self.scan_video_stream(msg, start_ts)
+
+    # ------------------------------ Quét ảnh / video ------------------------------
+    async def scan_image_array(
+        self, img: np.ndarray, start_ts: float, known: Set[str], fallback: bool = True
+    ) -> List[str]:
+        """
+        Dò từng dòng chữ, đọc lại mỗi dòng nhiều lần rồi bỏ phiếu. Dòng nào xong là nhập code ngay.
+        `known` là tập code đã thấy trong cùng 1 ảnh/video để không báo trùng. Trả về code MỚI.
+        """
+        loop = asyncio.get_running_loop()
+        up, items = await loop.run_in_executor(_ocr_pool, detect_lines, img)
+        logger.info("Dò được %d dòng chữ sau %.2fs", len(items), time.monotonic() - start_ts)
+
+        new: List[str] = []
+        futs = [loop.run_in_executor(_ocr_pool, verify_line, up, box, txt) for box, txt in items]
+        for fut in asyncio.as_completed(futs):
+            try:
+                codes = await fut
+            except Exception:
+                logger.exception("Lỗi đọc 1 dòng")
+                continue
+            fresh = [c for c in codes if c not in known]
+            if fresh:
+                known.update(fresh)
+                new.extend(fresh)
+                logger.info("Code %s sau %.2fs", fresh, time.monotonic() - start_ts)
+                await self.add_codes(fresh)
+
+        if not new and not known and fallback:
+            try:
+                codes = await loop.run_in_executor(_ocr_pool, ocr_fallback, img)
+            except Exception:
+                logger.exception("Lỗi quét dự phòng")
+                codes = []
+            fresh = [c for c in codes if c not in known]
+            if fresh:
+                known.update(fresh)
+                new.extend(fresh)
+                await self.add_codes(fresh)
+        return new
+
+    async def _report_scan(self, label_vi: str, known: Set[str], start_ts: float) -> None:
+        elapsed = time.monotonic() - start_ts
+        if known:
+            lst = "\n".join(f"{i + 1}. {c}" for i, c in enumerate(sorted(known)))
+            self.spawn(self.notify_admin(f"✅ Quét {label_vi} xong sau {elapsed:.2f}s: {len(known)} code\n{lst}"))
+        else:
+            self.spawn(
+                self.notify_admin(f"❌ Quét {label_vi} xong sau {elapsed:.2f}s nhưng không thấy code hợp lệ (8 ký tự chữ/số).")
+            )
+
+    async def scan_image_bytes(self, data: bytes, start_ts: float) -> None:
+        self.active_scans += 1
+        self._ensure_session()
+        try:
+            img = await asyncio.to_thread(decode_image, data)
+            if img is None:
+                self.spawn(self.notify_admin("⚠️ Không đọc được file ảnh."))
+                return
+            known: Set[str] = set()
+            await self.scan_image_array(img, start_ts, known)
+            await self._report_scan("hình ảnh", known, start_ts)
+        finally:
+            self.active_scans -= 1
+
+    async def scan_video_stream(self, msg, start_ts: float) -> None:
+        """
+        Video trong nhóm: tải dần từng đoạn 512KB xuống 1 file tạm trên đĩa (RAM không giữ video),
+        cứ có thêm dữ liệu là chụp khung hình mới và quét code luôn. Đã có code và nhiều khung liền
+        không ra code mới thì dừng tải sớm. Video không mở được khi đang tải dở (metadata nằm cuối file)
+        thì tự chờ tải xong rồi mới quét.
+        """
+        client = self.tele_client
+        if not client:
+            return
+        self.active_scans += 1
+        self._ensure_session()
+        known: Set[str] = set()
+        try:
             with tempfile.TemporaryDirectory() as tmpdir:
-                media_path = await msg.download_media(file=os.path.join(tmpdir, "media.mp4"))
-                if not media_path or not os.path.exists(media_path):
-                    self.spawn(self.notify_admin("⚠️ Không tải được video từ nhóm Telegram."))
-                    return
-                logger.info("Tải video xong sau %.2fs", time.monotonic() - start_ts)
-                await self.scan_video_file(media_path, start_ts)
+                path = os.path.join(tmpdir, "video.mp4")
+                done = asyncio.Event()
+
+                async def downloader() -> None:
+                    try:
+                        with open(path, "wb") as f:
+                            async for chunk in client.iter_download(msg.media, request_size=VIDEO_CHUNK):
+                                f.write(chunk)
+                                f.flush()
+                    finally:
+                        done.set()
+
+                dl = asyncio.create_task(downloader())
+                state: dict = {}
+                last_size = 0
+                idle = 0
+                try:
+                    while True:
+                        finished = done.is_set()
+                        size = os.path.getsize(path) if os.path.exists(path) else 0
+                        if finished or size - last_size >= VIDEO_MIN_GROW:
+                            last_size = size
+                            frames = await asyncio.to_thread(grab_new_frames, path, state, finished)
+                            for fr in frames:
+                                new = await self.scan_image_array(fr, start_ts, known, fallback=False)
+                                idle = 0 if new else idle + 1
+                            if frames:
+                                logger.info(
+                                    "Video: đã %d KB, %d khung mới, %d code, %.2fs",
+                                    size // 1024, len(frames), len(known), time.monotonic() - start_ts,
+                                )
+                            if known and idle >= VIDEO_IDLE_FRAMES and not finished:
+                                logger.info("Video: dừng tải sớm vì không ra code mới")
+                                break
+                        if finished:
+                            break
+                        await asyncio.sleep(0.3)
+                finally:
+                    if not dl.done():
+                        dl.cancel()
+                    try:
+                        await dl
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception as exc:
+                        logger.warning("Tải video lỗi: %s", exc)
+            await self._report_scan("video", known, start_ts)
+        except Exception:
+            logger.exception("Lỗi quét video")
+            self.spawn(self.notify_admin("⚠️ Lỗi khi quét video."))
+        finally:
+            self.active_scans -= 1
+
+    async def scan_video_file(self, media_path: str, start_ts: float) -> None:
+        """Video admin gửi thẳng cho bot (đã có đủ file trên đĩa)."""
+        self.active_scans += 1
+        self._ensure_session()
+        try:
+            known: Set[str] = set()
+            frames = await asyncio.to_thread(grab_new_frames, media_path, {}, True)
+            for fr in frames:
+                await self.scan_image_array(fr, start_ts, known, fallback=False)
+            await self._report_scan("video", known, start_ts)
+        finally:
+            self.active_scans -= 1
 
     async def scan_file_and_redeem(
         self, media_path: str, kind: str, extra_codes: List[str], start_ts: float
@@ -984,103 +1292,6 @@ class AutomationCoordinator:
             await self.scan_image_bytes(data, start_ts)
         else:
             await self.scan_video_file(media_path, start_ts)
-
-    async def scan_image_streaming(self, img: np.ndarray, start_ts: float) -> List[str]:
-        loop = asyncio.get_running_loop()
-        boxes = await asyncio.to_thread(find_text_boxes, img)
-        logger.info("Tìm thấy %d dòng chữ sau %.2fs", len(boxes), time.monotonic() - start_ts)
-        found: List[str] = []
-        futs = [loop.run_in_executor(_ocr_pool, ocr_line, img, b) for b in boxes]
-        for fut in asyncio.as_completed(futs):
-            try:
-                text = await fut
-            except Exception:
-                continue
-            for c in parse_candidate_codes([text], allow_fallback=False):
-                if c not in found:
-                    found.append(c)
-                    logger.info("Code %s sau %.2fs", c, time.monotonic() - start_ts)
-                    await self.add_codes([c])   # nhập NGAY, không chờ các dòng khác
-        if found:
-            self.spawn(
-                self.notify_admin(
-                    f"✅ Quét xong sau {time.monotonic() - start_ts:.2f}s: {len(found)} code\n"
-                    + "\n".join(found)
-                )
-            )
-        return found
-
-    async def scan_image_bytes(self, data: bytes, start_ts: float) -> None:
-        """
-        Quét từng dòng màu vàng và đẩy code vào hàng đợi ngay lập tức;
-        nếu không có dòng vàng nào thì mới chạy các lượt quét dự phòng.
-        """
-        self.active_scans += 1
-        self._ensure_session()  # bật sẵn các tab chờ code ngay từ lúc bắt đầu quét
-        try:
-            img = await asyncio.to_thread(decode_image, data)
-            if img is None:
-                self.spawn(self.notify_admin("⚠️ Không đọc được file ảnh."))
-                return
-
-            streamed = await self.scan_image_streaming(img, start_ts)
-            if streamed:
-                return
-
-            found: List[str] = []
-            raw_all: List[str] = []
-            batches = 0
-            passes = [
-                ("band1", lambda im: ocr_pass_band(im, 0.0, 0.40)),
-                ("band2", lambda im: ocr_pass_band(im, 0.30, 0.70)),
-                ("band3", lambda im: ocr_pass_band(im, 0.60, 1.0)),
-                ("tiles", ocr_pass_tiles),
-                ("enhanced", ocr_pass_enhanced),
-            ]
-            for name, fn in passes:
-                if name in ("tiles", "enhanced") and found:
-                    continue  # các dải đã có code thì bỏ các lượt dự phòng cho nhanh
-                async with self.ocr_lock:
-                    lines = await asyncio.to_thread(fn, img)
-                raw_all.extend(lines)
-                new = [c for c in parse_candidate_codes(raw_all, allow_fallback=False) if c not in found]
-                logger.info("Lượt OCR %s xong sau %.2fs: %d code mới", name, time.monotonic() - start_ts, len(new))
-                if new:
-                    found.extend(new)
-                    batches += 1
-                    await self.announce_and_add(new, "hình ảnh", start_ts, extra=batches > 1)
-
-            if not found:
-                sample_raw = ", ".join(raw_all[:15]) if raw_all else "Không đọc được chữ nào"
-                self.spawn(
-                    self.notify_admin(
-                        f"❌ Quét hình ảnh xong sau {time.monotonic() - start_ts:.2f}s nhưng không thấy code hợp lệ.\n"
-                        f"• Chữ OCR đọc được: {sample_raw}"
-                    )
-                )
-            elif batches > 1:
-                self.spawn(self.notify_admin(f"🧮 Tổng cộng quét được {len(found)} code từ hình ảnh."))
-        finally:
-            self.active_scans -= 1
-
-    async def scan_video_file(self, media_path: str, start_ts: float) -> None:
-        self.active_scans += 1
-        self._ensure_session()
-        try:
-            async with self.ocr_lock:
-                codes, raw_lines = await asyncio.to_thread(extract_codes_from_video, media_path)
-            if not codes:
-                sample_raw = ", ".join(raw_lines[:15]) if raw_lines else "Không đọc được chữ nào"
-                self.spawn(
-                    self.notify_admin(
-                        f"❌ Quét video xong sau {time.monotonic() - start_ts:.2f}s nhưng không thấy code hợp lệ.\n"
-                        f"• Chữ OCR đọc được: {sample_raw}"
-                    )
-                )
-                return
-            await self.announce_and_add(codes, "video", start_ts)
-        finally:
-            self.active_scans -= 1
 
     async def announce_and_add(
         self, codes: List[str], label_vi: str, start_ts: float, extra: bool = False
@@ -1096,7 +1307,6 @@ class AutomationCoordinator:
 
     # ------------------------------ Nhập code -------------------------------
     async def add_codes(self, codes: List[str]) -> None:
-        """Đẩy code vào hàng đợi; quét ra code nào là các tab đang chờ nhập ngay code đó."""
         fresh = 0
         for c in codes:
             if c in self.used_codes or c in self.queued_codes:
@@ -1120,8 +1330,6 @@ class AutomationCoordinator:
                 ran = await self._redeem_round()
                 if not ran:
                     break
-                # Chỉ chạy đợt mới khi có code MỚI về trong lúc đợt cũ đang kết thúc.
-                # Code dư của đợt cũ giữ nguyên trong hàng đợi, chờ đợt sau.
                 if self.fresh_pending <= 0 or self.code_q.empty():
                     break
         except Exception as exc:
@@ -1131,10 +1339,6 @@ class AutomationCoordinator:
             self.session_running = False
 
     async def _redeem_round(self) -> bool:
-        """
-        1 đợt: mỗi TK chỉ được nhập tối đa 1 code.
-        Các tab lấy TK lần lượt, code nào quét ra là tab rảnh nhập ngay.
-        """
         accounts = await store.load_accounts()
         if not accounts:
             if self.queued_codes:
@@ -1167,7 +1371,6 @@ class AutomationCoordinator:
             *[self._tab_worker(i + 1, pages[i], acc_q, stats) for i in range(n_workers)],
             return_exceptions=True,
         )
-        # Hết đợt: code còn dư coi là "cũ", chỉ code mới về sau mới kích hoạt đợt mới.
         self.fresh_pending = 0
 
         leftover = sorted(self.queued_codes)
@@ -1194,7 +1397,6 @@ class AutomationCoordinator:
         return True
 
     async def _next_code(self) -> Optional[Tuple[str, int]]:
-        """Lấy code kế tiếp. Hàng đợi tạm hết mà ảnh vẫn đang quét thì chờ code mới ra."""
         while True:
             try:
                 return self.code_q.get_nowait()
@@ -1210,10 +1412,6 @@ class AutomationCoordinator:
         acc_q: "asyncio.Queue",
         stats: Dict[str, list],
     ) -> None:
-        """
-        Mỗi lượt: lấy 1 TK -> chờ 1 code -> nhập đúng 1 lần -> sang TK kế tiếp.
-        Thành công: xóa TK. Thất bại: giữ TK, chờ đợt sau.
-        """
         while True:
             try:
                 account = acc_q.get_nowait()
@@ -1222,7 +1420,7 @@ class AutomationCoordinator:
 
             item = await self._next_code()
             if item is None:
-                return  # hết code và không còn ảnh nào đang quét, TK giữ nguyên
+                return
             code, attempt = item
 
             status, note = await self.web_pool.submit_fast(page, code, account)
@@ -1258,7 +1456,7 @@ class AutomationCoordinator:
                 )
 
             elif status == "bad_account":
-                self.code_q.put_nowait((code, attempt))  # không đốt code, trả lại cho TK khác
+                self.code_q.put_nowait((code, attempt))
                 stats["bad_account"].append(account)
                 self.spawn(
                     self.notify_admin(
@@ -1267,10 +1465,10 @@ class AutomationCoordinator:
                     )
                 )
 
-            else:  # error
+            else:
                 stats["error"].append((account, code, note))
                 if attempt < 1:
-                    self.code_q.put_nowait((code, attempt + 1))  # thử lại 1 lần với TK khác
+                    self.code_q.put_nowait((code, attempt + 1))
                 else:
                     self.used_codes.add(code)
                     self.queued_codes.discard(code)
@@ -1280,7 +1478,7 @@ class AutomationCoordinator:
                         f"• TK: {account}\n• Code: {code}\n• Ghi chú: {note}"
                     )
                 )
-                try:  # làm mới tab để lần sau không bị kẹt popup cũ
+                try:
                     await page.goto(self.web_pool.url, wait_until="domcontentloaded", timeout=30000)
                 except Exception:
                     pass
@@ -1297,11 +1495,35 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("➕ Đăng ký thêm TK nhập code", callback_data="reg_accounts"),
             ],
             [
+                InlineKeyboardButton("👥 Nhóm theo dõi", callback_data="groups_menu"),
+            ],
+            [
                 InlineKeyboardButton("📋 Xem danh sách TK", callback_data="list_accounts"),
                 InlineKeyboardButton("🗑️ Xóa toàn bộ TK", callback_data="clear_accounts"),
             ],
         ]
     )
+
+
+async def groups_text_and_keyboard() -> Tuple[str, InlineKeyboardMarkup]:
+    groups = await store.list_groups()
+    rows: List[List[InlineKeyboardButton]] = []
+    if groups:
+        body = "\n".join(f"{i + 1}. {link}" for i, (_gid, link) in enumerate(groups))
+        text = f"👥 Nhóm đang theo dõi ({len(groups)}):\n{body}\n\nBấm ✏️ để sửa link, 🗑️ để xóa."
+        for gid, link in groups:
+            short = re.sub(r"^https?://", "", link)[:26]
+            rows.append(
+                [
+                    InlineKeyboardButton(f"✏️ {short}", callback_data=f"edit_group:{gid}"),
+                    InlineKeyboardButton("🗑️ Xóa", callback_data=f"del_group:{gid}"),
+                ]
+            )
+    else:
+        text = "👥 Chưa có nhóm theo dõi nào."
+    rows.append([InlineKeyboardButton("➕ Thêm nhóm", callback_data="add_group")])
+    rows.append([InlineKeyboardButton("⬅️ Về menu chính", callback_data="back_menu")])
+    return text, InlineKeyboardMarkup(rows)
 
 
 def is_admin(update: Update) -> bool:
@@ -1315,11 +1537,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     coord: AutomationCoordinator = context.bot_data["coord"]
     ok, status_msg = await coord.start_userbot_if_ready()
     accs = await store.load_accounts()
+    groups = await store.list_groups()
     db_mode = "PostgreSQL" if store.use_pg else "SQLite Fallback"
     text = (
         "🤖 BOT QUÉT VIDEO & HÌNH ẢNH TỰ ĐỘNG\n"
         f"• Lưu trữ dữ liệu: {db_mode}\n"
-        f"• Nhóm theo dõi: {TARGET_GROUP}\n"
+        f"• Số nhóm theo dõi: {len(groups)}\n"
         f"• Trang nhập code: {TARGET_URL}\n"
         f"• Tab đã mở sẵn: {coord.web_pool.ready_count()}/{NUM_TABS}\n"
         f"• Trạng thái Tele: {status_msg} ({'OK' if ok else 'Chưa xong'})\n"
@@ -1354,7 +1577,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await query.message.reply_text("⚠️ Bot chưa khởi tạo xong. Hãy gõ /start rồi bấm lại.")
         return
 
-    data = query.data
+    data = query.data or ""
     try:
         if data == "setup_tele":
             coord.login_state["step"] = "wait_api_id"
@@ -1385,6 +1608,37 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 "🗑️ Đã xóa toàn bộ danh sách tài khoản chờ nhập code.",
                 reply_markup=main_menu_keyboard(),
             )
+
+        elif data == "back_menu":
+            await query.message.reply_text("Chọn chức năng bên dưới:", reply_markup=main_menu_keyboard())
+
+        elif data == "groups_menu":
+            text, kb = await groups_text_and_keyboard()
+            await query.message.reply_text(text, reply_markup=kb)
+
+        elif data == "add_group":
+            coord.login_state["step"] = "wait_group_add"
+            await query.message.reply_text(
+                "Gửi link nhóm cần theo dõi (mỗi dòng 1 nhóm). Ví dụ:\n"
+                "https://t.me/ten_nhom\n@ten_nhom\nhttps://t.me/+AbCdEfGh (link mời)"
+            )
+
+        elif data.startswith("edit_group:"):
+            gid = int(data.split(":", 1)[1])
+            current = dict(await store.list_groups()).get(gid)
+            if not current:
+                await query.message.reply_text("⚠️ Nhóm này không còn trong danh sách.")
+                return
+            coord.login_state["step"] = "wait_group_edit"
+            coord.login_state["edit_id"] = gid
+            await query.message.reply_text(f"Nhóm hiện tại: {current}\nGửi link mới để thay thế:")
+
+        elif data.startswith("del_group:"):
+            gid = int(data.split(":", 1)[1])
+            await store.remove_group(gid)
+            ok, msg = await coord.refresh_groups()
+            text, kb = await groups_text_and_keyboard()
+            await query.message.reply_text(f"🗑️ Đã xóa nhóm.\n{msg}\n\n{text}", reply_markup=kb)
     except Exception as exc:
         logger.exception("Lỗi xử lý callback data=%s", data)
         if query.message:
@@ -1398,6 +1652,40 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     coord: AutomationCoordinator = context.bot_data["coord"]
     text = update.message.text.strip()
     step = coord.login_state.get("step")
+
+    if step == "wait_group_add":
+        links = [normalize_group_link(ln) for ln in text.splitlines() if ln.strip()]
+        bad = [ln for ln, l in zip([x for x in text.splitlines() if x.strip()], links) if not l]
+        links = [l for l in links if l]
+        if not links:
+            await update.message.reply_text("❌ Link không hợp lệ. Gửi lại dạng https://t.me/ten_nhom hoặc @ten_nhom:")
+            return
+        added = await store.add_groups(links)
+        coord.login_state.pop("step", None)
+        ok, msg = await coord.refresh_groups()
+        note = f"\n⚠️ Bỏ qua dòng không hợp lệ: {', '.join(bad)}" if bad else ""
+        added_str = "\n".join(f"• {x}" for x in added) if added else "(Không có nhóm mới — đã tồn tại)"
+        gtext, kb = await groups_text_and_keyboard()
+        await update.message.reply_text(
+            f"✅ Đã thêm {len(added)} nhóm:\n{added_str}{note}\n\n{msg}\n\n{gtext}", reply_markup=kb
+        )
+        return
+
+    if step == "wait_group_edit":
+        link = normalize_group_link(text)
+        if not link:
+            await update.message.reply_text("❌ Link không hợp lệ. Gửi lại dạng https://t.me/ten_nhom hoặc @ten_nhom:")
+            return
+        gid = int(coord.login_state.get("edit_id", 0))
+        if not await store.update_group(gid, link):
+            await update.message.reply_text("⚠️ Link này đã có trong danh sách nhóm khác. Gửi link khác:")
+            return
+        coord.login_state.pop("step", None)
+        coord.login_state.pop("edit_id", None)
+        ok, msg = await coord.refresh_groups()
+        gtext, kb = await groups_text_and_keyboard()
+        await update.message.reply_text(f"✅ Đã đổi sang {link}\n{msg}\n\n{gtext}", reply_markup=kb)
+        return
 
     if step == "wait_accounts":
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -1544,11 +1832,10 @@ async def _finish_login(update: Update, coord: AutomationCoordinator, client: Te
 
     coord.login_state.clear()
     coord.tele_client = client
-    ok, msg = await coord._attach_group_listener(client)
+    ok, msg = await coord.refresh_groups()
     coord.spawn(coord.web_pool.start())
     await update.message.reply_text(
-        f"✅ Đăng nhập & lưu session thành công! {msg}"
-        + ("" if ok else "\n⚠️ Chưa gắn được bộ theo dõi nhóm, hãy kiểm tra TARGET_GROUP."),
+        f"✅ Đăng nhập & lưu session thành công!\n{msg}",
         reply_markup=main_menu_keyboard(),
     )
 
@@ -1558,9 +1845,8 @@ async def post_init(app: Application) -> None:
     coord = AutomationCoordinator(app)
     app.bot_data["coord"] = coord
 
-    # Mở sẵn các tab ngay khi bot chạy (không cần chờ đăng nhập Telegram)
     coord.spawn(coord.warm_up_tabs())
-    coord.spawn(asyncio.to_thread(warm_up_ocr))  # nạp sẵn mô hình OCR trên từng luồng để không bị giật lần đầu
+    coord.spawn(asyncio.to_thread(warm_up_ocr))
 
     try:
         ok, msg = await coord.start_userbot_if_ready()
