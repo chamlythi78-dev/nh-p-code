@@ -619,8 +619,22 @@ def _rec(img: np.ndarray) -> Tuple[str, float]:
     return str(r), 0.5
 
 
+def _looks_like_code_line(txt: str) -> bool:
+    """Lọc nhanh: chỉ đọc kỹ những dòng có thể là code (bỏ câu chữ dài/ngắn không liên quan)."""
+    c = _alnum(txt)
+    if 7 <= len(c) <= 10:
+        return True
+    if len(c) > 10 and CODE_FUZZY.search(c):
+        return True  # 1 dòng dính nhiều code
+    return False
+
+
 def detect_lines(img: np.ndarray) -> Tuple[np.ndarray, List[Tuple[Tuple[int, int, int, int], str]]]:
     """Dò tất cả dòng chữ trong ảnh (không phụ thuộc màu chữ). Trả về (ảnh đã phóng to, [(box, chữ)])."""
+    h0, w0 = img.shape[:2]
+    if max(h0, w0) > 1280:  # ảnh/khung video quá lớn: thu nhỏ cho dò nhanh hơn
+        f = 1280.0 / max(h0, w0)
+        img = cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
     up = _upscale(img, min_long=1200, max_factor=3.0)
     res, _ = _engine()(up, use_cls=False)
     items: List[Tuple[Tuple[int, int, int, int], str]] = []
@@ -629,7 +643,7 @@ def detect_lines(img: np.ndarray) -> Tuple[np.ndarray, List[Tuple[Tuple[int, int
             pts, txt = it[0], str(it[1])
         except Exception:
             continue
-        if len(_alnum(txt)) < 6:
+        if not _looks_like_code_line(txt):
             continue
         xs = [int(p[0]) for p in pts]
         ys = [int(p[1]) for p in pts]
@@ -637,6 +651,8 @@ def detect_lines(img: np.ndarray) -> Tuple[np.ndarray, List[Tuple[Tuple[int, int
         if x1 - x0 < 20 or y1 - y0 < 8:
             continue
         items.append(((x0, y0, x1 - x0, y1 - y0), txt))
+    # dòng đã trông giống code (bắt đầu 8K/BK...) đọc trước để ra code sớm nhất
+    items.sort(key=lambda it: 0 if extract_codes(it[1])[0] else 1)
     return up, items
 
 
@@ -663,8 +679,20 @@ def verify_line(up: np.ndarray, box: Tuple[int, int, int, int], first_text: str)
             votes[c] = votes.get(c, 0.0) + weight * factor
 
     vote(first_text, 1.0)
+    first_codes = extract_codes(first_text)[0]
+
+    # Đọc lại lần 1 trên ảnh gốc: trùng với lần dò đầu thì chốt luôn (đa số dòng dừng ở đây)
+    try:
+        t, conf = _rec(crop)
+        vote(t, max(conf, 0.1))
+        if first_codes and extract_codes(t)[0] == first_codes:
+            return first_codes
+    except Exception:
+        pass
+
+    # Không khớp (hay gặp khi code bị gạch ngang): đọc thêm bản xóa gạch + tăng tương phản rồi bỏ phiếu
     no_strike = remove_strike(crop)
-    for variant in (crop, no_strike, _enhance(no_strike)):
+    for variant in (no_strike, _enhance(no_strike)):
         try:
             t, conf = _rec(variant)
         except Exception:
@@ -865,6 +893,12 @@ class CodeWebPool:
             logger.info("Đã mở sẵn %d tab tới %s", len(self._pages), self.url)
 
     async def get_ready_pages(self) -> List[Page]:
+        # Trình duyệt đang chạy thì dùng luôn các tab hiện có (tab lạc trang sẽ tự về trang nhập code khi nhập),
+        # không chờ mở lại từng tab làm chậm lần nhập đầu.
+        if self._browser and self._browser.is_connected():
+            live = [p for p in self._pages if not p.is_closed()]
+            if live:
+                return live
         await self.start()
         return [p for p in self._pages if not p.is_closed()]
 
@@ -1133,7 +1167,6 @@ class AutomationCoordinator:
             return
 
         label_vi = "hình ảnh" if kind == "image" else "video"
-        self.spawn(self.notify_admin(f"📥 Phát hiện {label_vi} mới trong nhóm, đang quét code..."))
 
         if kind == "image":
             data = await msg.download_media(file=bytes)  # tải thẳng vào RAM, ảnh nhỏ nên không đáng kể
@@ -1213,14 +1246,11 @@ class AutomationCoordinator:
     async def _report_scan(self, label_vi: str, known: Set[str], start_ts: float) -> None:
         elapsed = time.monotonic() - start_ts
         if known:
-            lst = "\n".join(f"{i + 1}. {c}" for i, c in enumerate(sorted(known)))
-            self.spawn(self.notify_admin(f"✅ Quét {label_vi} xong sau {elapsed:.2f}s: {len(known)} code\n{lst}"))
+            self.spawn(self.notify_admin(f"🔍 Quét được {len(known)} code ({elapsed:.1f}s): " + ", ".join(sorted(known))))
         elif self.acc_total <= 0:
-            self.spawn(self.notify_admin("⚠️ Chưa có TK nào chờ nhập code nên bot không quét. Bấm '➕ Đăng ký thêm TK nhập code' trước."))
+            self.spawn(self.notify_admin("⚠️ Chưa có TK nào chờ nhập code nên bot không quét."))
         else:
-            self.spawn(
-                self.notify_admin(f"❌ Quét {label_vi} xong sau {elapsed:.2f}s nhưng không thấy code hợp lệ (8 ký tự chữ/số).")
-            )
+            self.spawn(self.notify_admin(f"❌ Không thấy code hợp lệ ({elapsed:.1f}s)"))
 
     async def scan_image_bytes(self, data: bytes, start_ts: float) -> None:
         self.active_scans += 1
@@ -1343,12 +1373,7 @@ class AutomationCoordinator:
         self, codes: List[str], label_vi: str, start_ts: float, extra: bool = False
     ) -> None:
         elapsed = time.monotonic() - start_ts
-        lst = "\n".join(f"{i + 1}. {c}" for i, c in enumerate(codes))
-        if extra:
-            head = f"➕ Quét bổ sung thêm {len(codes)} code (sau {elapsed:.2f}s)"
-        else:
-            head = f"✅ Quét {label_vi} xong sau {elapsed:.2f}s — lấy được {len(codes)} code"
-        self.spawn(self.notify_admin(f"{head}:\n{lst}\n\nĐang nhập lên {TARGET_URL} ..."))
+        self.spawn(self.notify_admin(f"🔍 Quét được {len(codes)} code ({elapsed:.1f}s): " + ", ".join(codes)))
         await self.add_codes(codes)
 
     # ------------------------------ Nhập code -------------------------------
@@ -1388,13 +1413,7 @@ class AutomationCoordinator:
         accounts = await store.load_accounts()
         if not accounts:
             if self.queued_codes:
-                self.spawn(
-                    self.notify_admin(
-                        "⚠️ Không còn tài khoản nào chờ nhập code. "
-                        "Bấm '➕ Đăng ký thêm TK nhập code' để thêm TK.\n"
-                        f"🎟️ Code đang giữ lại: {', '.join(sorted(self.queued_codes))}"
-                    )
-                )
+                self.spawn(self.notify_admin("⚠️ Hết TK chờ nhập code. Code đang giữ: " + ", ".join(sorted(self.queued_codes))))
             return False
 
         try:
@@ -1417,27 +1436,6 @@ class AutomationCoordinator:
             *[self._tab_worker(i + 1, pages[i], acc_q, stats) for i in range(n_workers)],
             return_exceptions=True,
         )
-        leftover = sorted(self.queued_codes)
-        if not any(stats.values()) and not leftover:
-            return True
-        remaining_accounts = await store.load_accounts()
-
-        lines = ["📊 TỔNG KẾT ĐỢT NHẬP CODE"]
-        lines.append(f"✅ Thành công: {len(stats['success'])}")
-        for acc, code in stats["success"]:
-            lines.append(f"   • {acc} ← {code}")
-        lines.append(f"❌ Nhập thất bại (TK chờ đợt sau): {len(stats['fail'])}")
-        if stats["bad_account"]:
-            lines.append(
-                "🚫 TK bị web từ chối (giữ lại trong danh sách chờ): "
-                + ", ".join(sorted(set(stats["bad_account"])))
-            )
-        if stats["error"]:
-            lines.append(f"⚠️ Lỗi/không rõ kết quả: {len(stats['error'])}")
-        lines.append(f"👥 TK còn chờ nhập code: {len(remaining_accounts)}")
-        if leftover:
-            lines.append(f"🎟️ Code còn dư (nhập ở đợt sau): {', '.join(leftover)}")
-        self.spawn(self.notify_admin("\n".join(lines)))
         return True
 
     async def _next_code(self) -> Optional[Tuple[str, int]]:
@@ -1470,45 +1468,24 @@ class AutomationCoordinator:
             status, note = await self.web_pool.submit_fast(page, code, account)
             self.spawn(store.insert_scan_log(account, code, f"[{status}] {note}"))
 
+            icon = {"success": "✅", "fail": "❌", "bad_account": "🚫"}.get(status, "⚠️")
+            self.spawn(self.notify_admin(f"{icon} {account} ← {code}\n{note}"))
+
             if status == "success":
                 self.used_codes.add(code)
                 self.queued_codes.discard(code)
                 self.acc_total = max(0, self.acc_total - 1)
                 stats["success"].append((account, code))
                 self.spawn(store.remove_account(account))
-                self.spawn(
-                    self.notify_admin(
-                        f"✅ THÀNH CÔNG [Tab {tab_no}]\n"
-                        f"• Tài khoản: {account}\n"
-                        f"• Mã code: {code}\n"
-                        f"• Web báo: {note}\n"
-                        f"→ Đã xóa TK này khỏi danh sách chờ nhập code."
-                    )
-                )
 
             elif status == "fail":
                 self.used_codes.add(code)
                 self.queued_codes.discard(code)
                 stats["fail"].append((account, code, note))
-                self.spawn(
-                    self.notify_admin(
-                        f"❌ THẤT BẠI [Tab {tab_no}]\n"
-                        f"• Tài khoản: {account}\n"
-                        f"• Mã code: {code}\n"
-                        f"• Web báo: {note}\n"
-                        f"→ TK giữ lại, chờ đợt code sau."
-                    )
-                )
 
             elif status == "bad_account":
-                self.code_q.put_nowait((code, attempt))
+                self.code_q.put_nowait((code, attempt))  # code chuyển cho TK khác, TK giữ lại
                 stats["bad_account"].append(account)
-                self.spawn(
-                    self.notify_admin(
-                        f"🚫 [Tab {tab_no}] Web từ chối TK {account}: {note}\n"
-                        f"→ Giữ TK trong danh sách chờ, code {code} chuyển cho TK khác."
-                    )
-                )
 
             else:
                 stats["error"].append((account, code, note))
@@ -1517,12 +1494,6 @@ class AutomationCoordinator:
                 else:
                     self.used_codes.add(code)
                     self.queued_codes.discard(code)
-                self.spawn(
-                    self.notify_admin(
-                        f"⚠️ [Tab {tab_no}] Chưa rõ kết quả\n"
-                        f"• TK: {account}\n• Code: {code}\n• Ghi chú: {note}"
-                    )
-                )
                 try:
                     await page.goto(self.web_pool.url, wait_until="domcontentloaded", timeout=30000)
                 except Exception:
