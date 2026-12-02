@@ -3,7 +3,9 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Set, Tuple
 
 import cv2
@@ -32,7 +34,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "9220244280"))
 TARGET_GROUP = os.getenv("TARGET_GROUP", "https://t.me/vn8kbet")
 TARGET_URL = os.getenv("TARGET_URL", "https://code8k8k.vip/")
-NUM_TABS = int(os.getenv("NUM_TABS", "6"))
+NUM_TABS = int(os.getenv("NUM_TABS", "12"))
 # Tự chuyển sang chế độ không giao diện (headless) khi chạy trên Linux không có màn hình (server).
 # Muốn ép thủ công thì đặt HEADLESS_BROWSER=true hoặc false.
 _headless_env = os.getenv("HEADLESS_BROWSER", "").strip().lower()
@@ -386,7 +388,16 @@ store = PostgresStore(DATABASE_URL)
 # ==============================================================================
 # QUÉT HÌNH ẢNH & VIDEO, TRÍCH XUẤT CODE
 # ==============================================================================
-ocr_engine = RapidOCR()
+OCR_WORKERS = 4
+_ocr_pool = ThreadPoolExecutor(OCR_WORKERS)
+_tls = threading.local()
+
+
+def _engine() -> RapidOCR:
+    if not hasattr(_tls, "e"):
+        _tls.e = RapidOCR()
+    return _tls.e
+
 
 IGNORE_WORDS = {
     "8KBET", "NHAPCODE", "KIEMTRACODE", "TAIKHOAN", "MACODE", "TRANGNHAPCODE",
@@ -448,7 +459,7 @@ def _enhance(img: np.ndarray) -> np.ndarray:
 def _run_ocr(img: np.ndarray, out: List[str]) -> None:
     if img is None or img.size == 0:
         return
-    result, _ = ocr_engine(img, use_cls=False)  # bỏ bước nhận diện góc xoay cho nhanh hơn
+    result, _ = _engine()(img, use_cls=False)  # bỏ bước nhận diện góc xoay cho nhanh hơn
     if result:
         for item in result:
             if len(item) >= 2 and item[1]:
@@ -463,6 +474,34 @@ def decode_image(data: bytes) -> Optional[np.ndarray]:
     return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
 
 
+def find_text_boxes(img: np.ndarray) -> List[Tuple[int, int, int, int]]:
+    """Tìm từng dòng chữ vàng (mỗi dòng 1 code). Chỉnh dải màu nếu ảnh khác."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (18, 70, 150), (45, 255, 255))
+    mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 5)))
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    W = img.shape[1]
+    boxes: List[Tuple[int, int, int, int]] = []
+    for c in cnts:
+        x, y, w, h = cv2.boundingRect(c)
+        if w >= W * 0.08 and h >= 10 and w / h >= 2.5:
+            boxes.append((x, y, w, h))
+    return sorted(boxes, key=lambda b: b[1])
+
+
+def ocr_line(img: np.ndarray, box: Tuple[int, int, int, int]) -> str:
+    x, y, w, h = box
+    p = 6
+    crop = img[max(0, y - p) : y + h + p, max(0, x - p) : x + w + p]
+    if crop is None or crop.size == 0:
+        return ""
+    res, _ = _engine()(crop, use_det=False, use_cls=False, use_rec=True)
+    if not res:
+        return ""
+    r = res[0]
+    return str(r[0] if isinstance(r, (list, tuple)) else r)
+
+
 # Quét ảnh theo từng lượt, lượt 1 nhanh nhất để bot nhập code ngay, các lượt sau chỉ bổ sung.
 def ocr_pass_full(img: np.ndarray) -> List[str]:
     lines: List[str] = []
@@ -473,7 +512,7 @@ def ocr_pass_full(img: np.ndarray) -> List[str]:
 def ocr_pass_band(img: np.ndarray, top: float, bottom: float) -> List[str]:
     """Quét 1 dải ngang của ảnh để code ở dải đầu ra sớm, không phải chờ đọc xong cả ảnh."""
     h = img.shape[0]
-    band = img[int(h * top): int(h * bottom), :]
+    band = img[int(h * top) : int(h * bottom), :]
     lines: List[str] = []
     if band.size:
         _run_ocr(_upscale(band, min_long=960, max_factor=2.5), lines)
@@ -483,7 +522,7 @@ def ocr_pass_band(img: np.ndarray, top: float, bottom: float) -> List[str]:
 def ocr_pass_tiles(img: np.ndarray) -> List[str]:
     lines: List[str] = []
     w = img.shape[1]
-    for reg in (img[:, : int(w * 0.36)], img[:, int(w * 0.64):]):
+    for reg in (img[:, : int(w * 0.36)], img[:, int(w * 0.64) :]):
         if reg.size:
             _run_ocr(_upscale(reg, min_long=1000, max_factor=3.0), lines)
     return lines
@@ -511,11 +550,16 @@ def _ocr_frames(frames: List[np.ndarray]) -> Tuple[List[str], List[str]]:
 
 
 def warm_up_ocr() -> None:
-    """Chạy thử 1 lần lúc khởi động để lần quét thật không bị chậm do nạp mô hình."""
+    """Chạy thử 1 lần trên từng luồng lúc khởi động để lần quét thật không bị chậm do nạp mô hình."""
     try:
         blank = np.full((200, 400, 3), 255, dtype=np.uint8)
         cv2.putText(blank, "8KWARM01", (20, 110), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 0), 3)
-        _run_ocr(blank, [])
+
+        def w(_):
+            _engine()(blank, use_cls=False)
+            _engine()(blank, use_det=False, use_cls=False, use_rec=True)
+
+        list(_ocr_pool.map(w, range(OCR_WORKERS)))
     except Exception:
         logger.exception("Khởi động OCR lỗi")
 
@@ -581,7 +625,49 @@ def extract_codes_from_video(video_path: str) -> Tuple[List[str], List[str]]:
 # TRÌNH DUYỆT: MỞ SẴN N TAB RIÊNG BIỆT TỚI TRANG NHẬP CODE
 # ==============================================================================
 class CodeWebPool:
-    def __init__(self, url: str, num_tabs: int = 6, headless: bool = False):
+    _FAST_JS = """
+    ([code, account]) => new Promise(resolve => {
+      const inputs = [...document.querySelectorAll('input')]
+        .filter(i => !i.type || ['text','tel','search'].includes(i.type));
+      const ph = i => (i.placeholder || '').toLowerCase();
+      const codeEl = inputs.find(i => ph(i).includes('code') || ph(i).includes('mã')) || inputs[0];
+      const accEl  = inputs.find(i => ph(i).includes('tài khoản') || ph(i).includes('account')) || inputs[1];
+      const setv = (el, v) => {
+        if (!el) return;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v);
+        el.dispatchEvent(new Event('input', {bubbles: true}));
+        el.dispatchEvent(new Event('change', {bubbles: true}));
+      };
+      const popupSel = '.swal2-popup, [role=dialog], .modal.show, .ant-modal-content, .van-dialog, .toast-body';
+      const readPopup = () => {
+        const p = [...document.querySelectorAll(popupSel)].pop();
+        if (!p || (!p.offsetParent && getComputedStyle(p).display === 'none')) return null;
+        const t = p.innerText.split('\\n').map(s => s.trim()).filter(s => s && s.toUpperCase() !== 'OK').join(' | ');
+        return t || null;
+      };
+      const closePopup = () => {
+        const b = document.querySelector('.swal2-confirm');
+        if (b) b.click();
+      };
+      const go = () => {
+        setv(codeEl, code); setv(accEl, account);
+        const btn = [...document.querySelectorAll('button, input[type=submit]')]
+          .find(b => /kiểm tra code/i.test(b.innerText || b.value || '')) ||
+          document.querySelector('button[type=submit]');
+        if (btn) btn.click();
+        const t0 = performance.now();
+        const timer = setInterval(() => {
+          const t = readPopup();
+          if (t) { clearInterval(timer); closePopup(); resolve(t); }
+          else if (performance.now() - t0 > 8000) { clearInterval(timer); resolve(''); }
+        }, 10);
+      };
+      // popup cũ còn sót thì đóng trước, rồi mới nhập
+      if (readPopup()) { closePopup(); setTimeout(go, 120); } else go();
+    })
+    """
+
+    def __init__(self, url: str, num_tabs: int = 12, headless: bool = False):
         self.url = url
         self.num_tabs = max(1, num_tabs)
         self.headless = headless
@@ -645,107 +731,19 @@ class CodeWebPool:
         await self.start()
         return [p for p in self._pages if not p.is_closed()]
 
-    async def _dismiss_popup(self, page: Page) -> None:
-        for sel in (".swal2-confirm", "button:has-text('OK')"):
-            try:
-                btn = page.locator(sel).first
-                if await btn.count() > 0 and await btn.is_visible():
-                    await btn.click(timeout=1500)
-                    await asyncio.sleep(0.05)
-            except Exception:
-                pass
-
-    async def submit_on_page(self, page: Page, code: str, account: str) -> Tuple[str, str]:
+    async def submit_fast(self, page: Page, code: str, account: str) -> Tuple[str, str]:
         """Trả về (trạng_thái, nội_dung_thông_báo). Trạng thái: success | fail | bad_account | error."""
         try:
             if page.is_closed():
                 return "error", "Tab đã bị đóng."
             if not self._on_site(page):
                 await page.goto(self.url, wait_until="domcontentloaded", timeout=30000)
-
-            await self._dismiss_popup(page)
-
-            code_input = page.locator(
-                "input[placeholder*='code' i], input[placeholder*='mã' i]"
-            ).first
-            if await code_input.count() == 0:
-                code_input = page.locator("input[type='text'], input:not([type])").nth(0)
-
-            acc_input = page.locator(
-                "input[placeholder*='tài khoản' i], input[placeholder*='account' i]"
-            ).first
-            if await acc_input.count() == 0:
-                acc_input = page.locator("input[type='text'], input:not([type])").nth(1)
-
-            await code_input.fill(code)   # fill tự thay toàn bộ nội dung cũ
-            await acc_input.fill(account)
-
-            submit_btn = page.locator(
-                "button:has-text('Kiểm Tra Code'), input[value*='Kiểm Tra Code'], button[type='submit']"
-            ).first
-            if await submit_btn.count() > 0:
-                await submit_btn.click()
-            else:
-                await acc_input.press("Enter")
-
-            note = await self._wait_for_result_text(page, timeout_sec=8.0)
-            await self._dismiss_popup(page)  # trả tab về trạng thái sẵn sàng cho lần nhập sau
-
+            note = await page.evaluate(self._FAST_JS, [code, account])
             if not note:
-                return "error", "Không bắt được nội dung thông báo trên trang (hết thời gian chờ)."
+                return "error", "Không bắt được thông báo (hết thời gian chờ)."
             return classify_result(note), note
         except Exception as exc:
-            logger.exception("Lỗi khi nhập code=%s cho tk=%s", code, account)
             return "error", f"Lỗi thao tác trình duyệt: {exc}"
-
-    async def _wait_for_result_text(self, page: Page, timeout_sec: float = 8.0) -> str:
-        deadline = time.monotonic() + timeout_sec
-
-        # Đường nhanh: trang dùng hộp thoại SweetAlert2 (như ảnh thông báo), chờ nó hiện là đọc ngay.
-        try:
-            popup = await page.wait_for_selector(".swal2-popup", state="visible", timeout=3000)
-            if popup:
-                txt = (await popup.inner_text()).strip()
-                lines = [
-                    ln.strip()
-                    for ln in txt.splitlines()
-                    if ln.strip() and ln.strip().upper() != "OK"
-                ]
-                if lines:
-                    return " | ".join(lines)
-        except Exception:
-            pass
-
-        candidate_selectors = [
-            ".swal2-popup",
-            "[role='dialog']",
-            ".modal.show",
-            ".modal-content",
-            ".ant-modal-content",
-            ".van-dialog",
-            ".toast-body",
-        ]
-        while time.monotonic() < deadline:
-            for sel in candidate_selectors:
-                loc = page.locator(sel).last
-                if await loc.count() > 0 and await loc.is_visible():
-                    txt = (await loc.inner_text()).strip()
-                    lines = [
-                        ln.strip()
-                        for ln in txt.splitlines()
-                        if ln.strip() and ln.strip().upper() != "OK"
-                    ]
-                    if lines:
-                        return " | ".join(lines)
-            await asyncio.sleep(0.05)
-
-        body_txt = (await page.locator("body").inner_text()).strip()
-        for kw in ["Thất bại", "Thành công", "Lỗi", "không tồn tại", "hết hạn", "đã sử dụng"]:
-            if kw.lower() in body_txt.lower():
-                for ln in body_txt.splitlines():
-                    if kw.lower() in ln.lower():
-                        return ln.strip()
-        return ""
 
     async def close(self) -> None:
         async with self._lock:
@@ -773,7 +771,7 @@ class AutomationCoordinator:
         self.web_pool = CodeWebPool(TARGET_URL, num_tabs=NUM_TABS, headless=HEADLESS_BROWSER)
         self.tele_client: Optional[TelegramClient] = None
         self.login_state: Dict[str, object] = {}
-        self.ocr_lock = asyncio.Lock()      # OCR chạy lần lượt
+        self.ocr_lock = asyncio.Lock()      # OCR dự phòng chạy lần lượt
         self.code_q: asyncio.Queue = asyncio.Queue()  # hàng đợi code chung cho các tab
         self.queued_codes: Set[str] = set()           # code đang nằm trong hàng đợi
         self.session_running = False
@@ -974,10 +972,35 @@ class AutomationCoordinator:
         else:
             await self.scan_video_file(media_path, start_ts)
 
+    async def scan_image_streaming(self, img: np.ndarray, start_ts: float) -> List[str]:
+        loop = asyncio.get_running_loop()
+        boxes = await asyncio.to_thread(find_text_boxes, img)
+        logger.info("Tìm thấy %d dòng chữ sau %.2fs", len(boxes), time.monotonic() - start_ts)
+        found: List[str] = []
+        futs = [loop.run_in_executor(_ocr_pool, ocr_line, img, b) for b in boxes]
+        for fut in asyncio.as_completed(futs):
+            try:
+                text = await fut
+            except Exception:
+                continue
+            for c in parse_candidate_codes([text], allow_fallback=False):
+                if c not in found:
+                    found.append(c)
+                    logger.info("Code %s sau %.2fs", c, time.monotonic() - start_ts)
+                    await self.add_codes([c])   # nhập NGAY, không chờ các dòng khác
+        if found:
+            self.spawn(
+                self.notify_admin(
+                    f"✅ Quét xong sau {time.monotonic() - start_ts:.2f}s: {len(found)} code\n"
+                    + "\n".join(found)
+                )
+            )
+        return found
+
     async def scan_image_bytes(self, data: bytes, start_ts: float) -> None:
         """
-        Quét ảnh theo từng lượt. Lượt 1 (toàn ảnh) xong là code vào hàng đợi và các tab nhập ngay,
-        các lượt sau chạy song song với việc nhập và chỉ thêm những code còn sót.
+        Quét từng dòng màu vàng và đẩy code vào hàng đợi ngay lập tức;
+        nếu không có dòng vàng nào thì mới chạy các lượt quét dự phòng.
         """
         self.active_scans += 1
         self._ensure_session()  # bật sẵn các tab chờ code ngay từ lúc bắt đầu quét
@@ -985,6 +1008,10 @@ class AutomationCoordinator:
             img = await asyncio.to_thread(decode_image, data)
             if img is None:
                 self.spawn(self.notify_admin("⚠️ Không đọc được file ảnh."))
+                return
+
+            streamed = await self.scan_image_streaming(img, start_ts)
+            if streamed:
                 return
 
             found: List[str] = []
@@ -1065,7 +1092,6 @@ class AutomationCoordinator:
             self.code_q.put_nowait((c, 0))
             fresh += 1
         if not fresh:
-            self.spawn(self.notify_admin("ℹ️ Các code này đã nhập hoặc đang chờ nhập trước đó, bỏ qua."))
             return
         self._ensure_session()
 
@@ -1191,17 +1217,14 @@ class AutomationCoordinator:
                     return  # hết code, TK này vẫn giữ nguyên trong danh sách chờ
                 code, attempt = item
 
-                status, note = await self.web_pool.submit_on_page(page, code, account)
+                status, note = await self.web_pool.submit_fast(page, code, account)
                 self.spawn(store.insert_scan_log(account, code, f"[{status}] {note}"))
 
                 if status == "success":
                     self.used_codes.add(code)
                     self.queued_codes.discard(code)
                     stats["success"].append((account, code))
-                    try:
-                        await store.remove_account(account)
-                    except Exception:
-                        logger.exception("Không xóa được TK %s", account)
+                    self.spawn(store.remove_account(account))
                     self.spawn(
                         self.notify_admin(
                             f"✅ THÀNH CÔNG [Tab {tab_no}]\n"
@@ -1528,7 +1551,7 @@ async def post_init(app: Application) -> None:
 
     # Mở sẵn các tab ngay khi bot chạy (không cần chờ đăng nhập Telegram)
     coord.spawn(coord.warm_up_tabs())
-    coord.spawn(asyncio.to_thread(warm_up_ocr))  # nạp sẵn mô hình OCR để lần quét đầu không bị chậm
+    coord.spawn(asyncio.to_thread(warm_up_ocr))  # nạp sẵn mô hình OCR trên từng luồng để không bị giật lần đầu
 
     ok, msg = await coord.start_userbot_if_ready()
     await coord.notify_admin(f"🚀 Bot đã khởi động.\n• Trạng thái: {msg} (Ready={ok})")
@@ -1540,6 +1563,7 @@ async def post_shutdown(app: Application) -> None:
         await coord.web_pool.close()
         if coord.tele_client:
             await coord.tele_client.disconnect()
+    _ocr_pool.shutdown(wait=False)
 
 
 def main() -> None:
