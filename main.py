@@ -23,6 +23,7 @@ from telegram.ext import (
     filters,
 )
 from telethon import TelegramClient, events
+from telethon.errors import AuthKeyDuplicatedError
 from telethon.errors import SessionPasswordNeededError
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
@@ -34,7 +35,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "9220244280"))
 TARGET_GROUP = os.getenv("TARGET_GROUP", "https://t.me/vn8kbet")
 TARGET_URL = os.getenv("TARGET_URL", "https://code8k8k.vip/")
-NUM_TABS = int(os.getenv("NUM_TABS", "3"))
+NUM_TABS = int(os.getenv("NUM_TABS", "12"))
 # Tự chuyển sang chế độ không giao diện (headless) khi chạy trên Linux không có màn hình (server).
 # Muốn ép thủ công thì đặt HEADLESS_BROWSER=true hoặc false.
 _headless_env = os.getenv("HEADLESS_BROWSER", "").strip().lower()
@@ -747,19 +748,6 @@ class CodeWebPool:
 
     async def close(self) -> None:
         async with self._lock:
-            for p in self._pages:
-                try:
-                    if not p.is_closed():
-                        await p.close()
-                except Exception:
-                    pass
-            self._pages = []
-            if self._context:
-                try:
-                    await self._context.close()
-                except Exception:
-                    pass
-                self._context = None
             if self._browser:
                 try:
                     await self._browser.close()
@@ -772,11 +760,7 @@ class CodeWebPool:
                 except Exception:
                     pass
                 self._playwright = None
-
-    async def recycle(self) -> None:
-        """Đóng sạch toàn bộ tab/trình duyệt cũ để giải phóng RAM rồi mở lại sẵn N tab mới."""
-        await self.close()
-        await self.start()
+            self._pages = []
 
 
 # ==============================================================================
@@ -855,7 +839,18 @@ class AutomationCoordinator:
             self.listening = False
 
         client = TelegramClient(StringSession(session_str), api_id, api_hash)
-        await client.connect()
+        try:
+            await client.connect()
+        except AuthKeyDuplicatedError:
+            await store.save_session_string("")  # xoá session đã bị Telegram huỷ
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            return False, (
+                "Session Telegram bị dùng từ 2 IP cùng lúc nên đã bị huỷ. "
+                "Cần đăng nhập lại (số điện thoại + OTP) và chỉ chạy bot ở 1 nơi."
+            )
 
         if not await client.is_user_authorized():
             self.tele_client = client
@@ -1120,13 +1115,11 @@ class AutomationCoordinator:
             self.spawn(self._run_session())
 
     async def _run_session(self) -> None:
-        did_run = False
         try:
             while True:
                 ran = await self._redeem_round()
                 if not ran:
                     break
-                did_run = True
                 # Chỉ chạy đợt mới khi có code MỚI về trong lúc đợt cũ đang kết thúc.
                 # Code dư của đợt cũ giữ nguyên trong hàng đợi, chờ đợt sau.
                 if self.fresh_pending <= 0 or self.code_q.empty():
@@ -1136,13 +1129,6 @@ class AutomationCoordinator:
             self.spawn(self.notify_admin(f"❌ Lỗi khi nhập code: {exc}"))
         finally:
             self.session_running = False
-            if did_run:
-                try:
-                    logger.info("Xong đợt nhập code -> đóng tab cũ và mở lại sẵn %d tab mới...", self.web_pool.num_tabs)
-                    await self.web_pool.recycle()
-                except Exception as exc:
-                    logger.exception("Lỗi khi mở lại tab sau đợt nhập code")
-                    self.spawn(self.notify_admin(f"⚠️ Đã đóng tab cũ nhưng mở lại tab mới bị lỗi: {exc}"))
 
     async def _redeem_round(self) -> bool:
         """
@@ -1576,22 +1562,23 @@ async def post_init(app: Application) -> None:
     coord.spawn(coord.warm_up_tabs())
     coord.spawn(asyncio.to_thread(warm_up_ocr))  # nạp sẵn mô hình OCR trên từng luồng để không bị giật lần đầu
 
-    ok, msg = await coord.start_userbot_if_ready()
+    try:
+        ok, msg = await coord.start_userbot_if_ready()
+    except Exception as exc:
+        logger.exception("Lỗi khởi động userbot")
+        ok, msg = False, f"Lỗi khởi động userbot: {exc}"
     await coord.notify_admin(f"🚀 Bot đã khởi động.\n• Trạng thái: {msg} (Ready={ok})")
 
 
 async def post_shutdown(app: Application) -> None:
     coord: Optional[AutomationCoordinator] = app.bot_data.get("coord")
     if coord:
-        tasks = set(coord._bg_tasks)
-        if coord._poll_task and not coord._poll_task.done():
-            coord._poll_task.cancel()
-            tasks.add(coord._poll_task)
-        for t in tasks:
+        for t in list(coord._bg_tasks):
             t.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        await coord.web_pool.close()
+        try:
+            await coord.web_pool.close()
+        except Exception:
+            pass
         if coord.tele_client:
             try:
                 await coord.tele_client.disconnect()
