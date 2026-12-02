@@ -913,6 +913,7 @@ class AutomationCoordinator:
         self.session_running = False
         self.active_scans = 0
         self.fresh_pending = 0
+        self.acc_total = 0                                 # số TK đang chờ nhập code (cache, làm mới mỗi lần quét)
         self.used_codes: Set[str] = set()
         self.listening = False
         self.group_entities: Dict[int, object] = {}       # peer_id -> entity của các nhóm đang theo dõi
@@ -1051,7 +1052,7 @@ class AutomationCoordinator:
         for pid, ent in entities.items():
             try:
                 for m in await client.get_messages(ent, limit=10):
-                    self.seen_msg_ids.add((pid, m.id))
+                    self._claim(m, pid)
             except Exception as exc:
                 logger.warning("Không đọc được tin cũ của nhóm: %s", exc)
         if self._poll_task is None or self._poll_task.done():
@@ -1074,7 +1075,7 @@ class AutomationCoordinator:
                     logger.warning("Dò tin nhóm lỗi: %s", exc)
                     continue
                 for m in sorted(msgs, key=lambda x: x.id):
-                    if (pid, m.id) not in self.seen_msg_ids:
+                    if self._claim(m, pid):  # đánh dấu ngay để không quét lại
                         logger.info("Dò dự phòng thấy tin mới id=%s", m.id)
                         self.spawn(self._safe_process(m))
 
@@ -1099,16 +1100,24 @@ class AutomationCoordinator:
                 return "video"
         return None
 
+    def _claim(self, msg, pid: Optional[int] = None) -> bool:
+        """Đánh dấu tin đã nhận xử lý. Trả False nếu tin này đã được xử lý/đang xử lý (tránh quét lặp)."""
+        keys = {(getattr(msg, "chat_id", None), msg.id)}
+        if pid is not None:
+            keys.add((pid, msg.id))
+        if any(k in self.seen_msg_ids for k in keys):
+            return False
+        self.seen_msg_ids.update(keys)
+        return True
+
     async def _on_new_group_message(self, event: events.NewMessage.Event) -> None:
+        if not self._claim(event.message):
+            return
         await self._safe_process(event.message)
 
     async def _process_message(self, msg) -> None:
         if not msg:
             return
-        key = (msg.chat_id, msg.id)
-        if key in self.seen_msg_ids:
-            return
-        self.seen_msg_ids.add(key)
         start_ts = time.monotonic()
         kind = self._detect_media_kind(msg)
         text = (getattr(msg, "raw_text", "") or "").strip()
@@ -1137,6 +1146,18 @@ class AutomationCoordinator:
             await self.scan_video_stream(msg, start_ts)
 
     # ------------------------------ Quét ảnh / video ------------------------------
+    async def refresh_need(self) -> int:
+        """Đọc số TK đang chờ. Có bao nhiêu TK thì chỉ cần quét bấy nhiêu code."""
+        try:
+            self.acc_total = len(await store.load_accounts())
+        except Exception:
+            logger.exception("Không đọc được số TK chờ")
+        return self.codes_needed()
+
+    def codes_needed(self) -> int:
+        """Số code còn cần = số TK chờ - số code đã nằm trong hàng đợi/đang nhập."""
+        return max(0, self.acc_total - len(self.queued_codes))
+
     async def scan_image_array(
         self, img: np.ndarray, start_ts: float, known: Set[str], fallback: bool = True
     ) -> List[str]:
@@ -1149,27 +1170,40 @@ class AutomationCoordinator:
         logger.info("Dò được %d dòng chữ sau %.2fs", len(items), time.monotonic() - start_ts)
 
         new: List[str] = []
+        if self.codes_needed() <= 0:
+            return new
         futs = [loop.run_in_executor(_ocr_pool, verify_line, up, box, txt) for box, txt in items]
-        for fut in asyncio.as_completed(futs):
-            try:
-                codes = await fut
-            except Exception:
-                logger.exception("Lỗi đọc 1 dòng")
-                continue
-            fresh = [c for c in codes if c not in known]
-            if fresh:
+        try:
+            for fut in asyncio.as_completed(futs):
+                try:
+                    codes = await fut
+                except Exception:
+                    logger.exception("Lỗi đọc 1 dòng")
+                    continue
+                fresh = [c for c in codes if c not in known]
+                if not fresh:
+                    continue
+                # chỉ lấy đủ số code còn cần, quét được code nào là nhập luôn code đó
+                fresh = fresh[: self.codes_needed()]
+                if not fresh:
+                    break
                 known.update(fresh)
                 new.extend(fresh)
                 logger.info("Code %s sau %.2fs", fresh, time.monotonic() - start_ts)
                 await self.add_codes(fresh)
+                if self.codes_needed() <= 0:
+                    break  # đủ code cho số TK đang chờ -> không quét thêm
+        finally:
+            for f in futs:
+                f.cancel()  # bỏ các dòng chưa kịp đọc
 
-        if not new and not known and fallback:
+        if not new and not known and fallback and self.codes_needed() > 0:
             try:
                 codes = await loop.run_in_executor(_ocr_pool, ocr_fallback, img)
             except Exception:
                 logger.exception("Lỗi quét dự phòng")
                 codes = []
-            fresh = [c for c in codes if c not in known]
+            fresh = [c for c in codes if c not in known][: self.codes_needed()]
             if fresh:
                 known.update(fresh)
                 new.extend(fresh)
@@ -1181,6 +1215,8 @@ class AutomationCoordinator:
         if known:
             lst = "\n".join(f"{i + 1}. {c}" for i, c in enumerate(sorted(known)))
             self.spawn(self.notify_admin(f"✅ Quét {label_vi} xong sau {elapsed:.2f}s: {len(known)} code\n{lst}"))
+        elif self.acc_total <= 0:
+            self.spawn(self.notify_admin("⚠️ Chưa có TK nào chờ nhập code nên bot không quét. Bấm '➕ Đăng ký thêm TK nhập code' trước."))
         else:
             self.spawn(
                 self.notify_admin(f"❌ Quét {label_vi} xong sau {elapsed:.2f}s nhưng không thấy code hợp lệ (8 ký tự chữ/số).")
@@ -1188,8 +1224,9 @@ class AutomationCoordinator:
 
     async def scan_image_bytes(self, data: bytes, start_ts: float) -> None:
         self.active_scans += 1
-        self._ensure_session()
         try:
+            await self.refresh_need()
+            self._ensure_session()
             img = await asyncio.to_thread(decode_image, data)
             if img is None:
                 self.spawn(self.notify_admin("⚠️ Không đọc được file ảnh."))
@@ -1211,9 +1248,10 @@ class AutomationCoordinator:
         if not client:
             return
         self.active_scans += 1
-        self._ensure_session()
         known: Set[str] = set()
         try:
+            await self.refresh_need()
+            self._ensure_session()
             with tempfile.TemporaryDirectory() as tmpdir:
                 path = os.path.join(tmpdir, "video.mp4")
                 done = asyncio.Event()
@@ -1239,6 +1277,8 @@ class AutomationCoordinator:
                             last_size = size
                             frames = await asyncio.to_thread(grab_new_frames, path, state, finished)
                             for fr in frames:
+                                if self.codes_needed() <= 0:
+                                    break
                                 new = await self.scan_image_array(fr, start_ts, known, fallback=False)
                                 idle = 0 if new else idle + 1
                             if frames:
@@ -1246,6 +1286,9 @@ class AutomationCoordinator:
                                     "Video: đã %d KB, %d khung mới, %d code, %.2fs",
                                     size // 1024, len(frames), len(known), time.monotonic() - start_ts,
                                 )
+                            if known and self.codes_needed() <= 0 and not finished:
+                                logger.info("Video: đủ code cho số TK đang chờ, dừng tải")
+                                break
                             if known and idle >= VIDEO_IDLE_FRAMES and not finished:
                                 logger.info("Video: dừng tải sớm vì không ra code mới")
                                 break
@@ -1271,11 +1314,14 @@ class AutomationCoordinator:
     async def scan_video_file(self, media_path: str, start_ts: float) -> None:
         """Video admin gửi thẳng cho bot (đã có đủ file trên đĩa)."""
         self.active_scans += 1
-        self._ensure_session()
         try:
+            await self.refresh_need()
+            self._ensure_session()
             known: Set[str] = set()
             frames = await asyncio.to_thread(grab_new_frames, media_path, {}, True)
             for fr in frames:
+                if self.codes_needed() <= 0:
+                    break
                 await self.scan_image_array(fr, start_ts, known, fallback=False)
             await self._report_scan("video", known, start_ts)
         finally:
@@ -1330,7 +1376,7 @@ class AutomationCoordinator:
                 ran = await self._redeem_round()
                 if not ran:
                     break
-                if self.fresh_pending <= 0 or self.code_q.empty():
+                if self.code_q.empty():
                     break
         except Exception as exc:
             logger.exception("Lỗi đợt nhập code")
@@ -1371,8 +1417,6 @@ class AutomationCoordinator:
             *[self._tab_worker(i + 1, pages[i], acc_q, stats) for i in range(n_workers)],
             return_exceptions=True,
         )
-        self.fresh_pending = 0
-
         leftover = sorted(self.queued_codes)
         if not any(stats.values()) and not leftover:
             return True
@@ -1429,6 +1473,7 @@ class AutomationCoordinator:
             if status == "success":
                 self.used_codes.add(code)
                 self.queued_codes.discard(code)
+                self.acc_total = max(0, self.acc_total - 1)
                 stats["success"].append((account, code))
                 self.spawn(store.remove_account(account))
                 self.spawn(
