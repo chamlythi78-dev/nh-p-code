@@ -747,6 +747,19 @@ class CodeWebPool:
 
     async def close(self) -> None:
         async with self._lock:
+            for p in self._pages:
+                try:
+                    if not p.is_closed():
+                        await p.close()
+                except Exception:
+                    pass
+            self._pages = []
+            if self._context:
+                try:
+                    await self._context.close()
+                except Exception:
+                    pass
+                self._context = None
             if self._browser:
                 try:
                     await self._browser.close()
@@ -759,7 +772,11 @@ class CodeWebPool:
                 except Exception:
                     pass
                 self._playwright = None
-            self._pages = []
+
+    async def recycle(self) -> None:
+        """Đóng sạch toàn bộ tab/trình duyệt cũ để giải phóng RAM rồi mở lại sẵn N tab mới."""
+        await self.close()
+        await self.start()
 
 
 # ==============================================================================
@@ -1103,11 +1120,13 @@ class AutomationCoordinator:
             self.spawn(self._run_session())
 
     async def _run_session(self) -> None:
+        did_run = False
         try:
             while True:
                 ran = await self._redeem_round()
                 if not ran:
                     break
+                did_run = True
                 # Chỉ chạy đợt mới khi có code MỚI về trong lúc đợt cũ đang kết thúc.
                 # Code dư của đợt cũ giữ nguyên trong hàng đợi, chờ đợt sau.
                 if self.fresh_pending <= 0 or self.code_q.empty():
@@ -1117,6 +1136,13 @@ class AutomationCoordinator:
             self.spawn(self.notify_admin(f"❌ Lỗi khi nhập code: {exc}"))
         finally:
             self.session_running = False
+            if did_run:
+                try:
+                    logger.info("Xong đợt nhập code -> đóng tab cũ và mở lại sẵn %d tab mới...", self.web_pool.num_tabs)
+                    await self.web_pool.recycle()
+                except Exception as exc:
+                    logger.exception("Lỗi khi mở lại tab sau đợt nhập code")
+                    self.spawn(self.notify_admin(f"⚠️ Đã đóng tab cũ nhưng mở lại tab mới bị lỗi: {exc}"))
 
     async def _redeem_round(self) -> bool:
         """
@@ -1557,9 +1583,20 @@ async def post_init(app: Application) -> None:
 async def post_shutdown(app: Application) -> None:
     coord: Optional[AutomationCoordinator] = app.bot_data.get("coord")
     if coord:
+        tasks = set(coord._bg_tasks)
+        if coord._poll_task and not coord._poll_task.done():
+            coord._poll_task.cancel()
+            tasks.add(coord._poll_task)
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         await coord.web_pool.close()
         if coord.tele_client:
-            await coord.tele_client.disconnect()
+            try:
+                await coord.tele_client.disconnect()
+            except Exception:
+                pass
     _ocr_pool.shutdown(wait=False)
 
 
