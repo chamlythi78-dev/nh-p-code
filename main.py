@@ -32,7 +32,7 @@ from telethon.tl.functions.channels import JoinChannelRequest
 # ==============================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "9220244280"))
-TARGET_GROUP = os.getenv("TARGET_GROUP", "https://t.me/thongbaocvx")
+TARGET_GROUP = os.getenv("TARGET_GROUP", "https://t.me/vn8kbet")
 TARGET_URL = os.getenv("TARGET_URL", "https://code8k8k.vip/")
 NUM_TABS = int(os.getenv("NUM_TABS", "12"))
 # Tự chuyển sang chế độ không giao diện (headless) khi chạy trên Linux không có màn hình (server).
