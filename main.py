@@ -776,6 +776,7 @@ class AutomationCoordinator:
         self.queued_codes: Set[str] = set()           # code đang nằm trong hàng đợi
         self.session_running = False
         self.active_scans = 0                         # số ảnh/video đang quét (có thể còn đẻ thêm code)
+        self.fresh_pending = 0                        # số code mới thêm vào mà chưa được đợt nào nhận
         self.used_codes: Set[str] = set()   # code đã thử, không nhập lại
         self.listening = False
         self.group_entity = None
@@ -1083,7 +1084,7 @@ class AutomationCoordinator:
 
     # ------------------------------ Nhập code -------------------------------
     async def add_codes(self, codes: List[str]) -> None:
-        """Đẩy code vào hàng đợi chung; nếu chưa có đợt nhập nào đang chạy thì bật đợt mới ngay."""
+        """Đẩy code vào hàng đợi; quét ra code nào là các tab đang chờ nhập ngay code đó."""
         fresh = 0
         for c in codes:
             if c in self.used_codes or c in self.queued_codes:
@@ -1093,6 +1094,7 @@ class AutomationCoordinator:
             fresh += 1
         if not fresh:
             return
+        self.fresh_pending += fresh
         self._ensure_session()
 
     def _ensure_session(self) -> None:
@@ -1100,39 +1102,35 @@ class AutomationCoordinator:
             self.session_running = True
             self.spawn(self._run_session())
 
-    def _drain_queue(self) -> List[str]:
-        left: List[str] = []
-        while not self.code_q.empty():
-            code = self.code_q.get_nowait()[0]
-            self.queued_codes.discard(code)
-            left.append(code)
-        return left
-
     async def _run_session(self) -> None:
         try:
-            # Chạy khi còn code hoặc còn ảnh đang quét (các tab đứng chờ code mới ra là nhập ngay)
-            while not self.code_q.empty() or self.active_scans > 0:
+            while True:
                 ran = await self._redeem_round()
                 if not ran:
+                    break
+                # Chỉ chạy đợt mới khi có code MỚI về trong lúc đợt cũ đang kết thúc.
+                # Code dư của đợt cũ giữ nguyên trong hàng đợi, chờ đợt sau.
+                if self.fresh_pending <= 0 or self.code_q.empty():
                     break
         except Exception as exc:
             logger.exception("Lỗi đợt nhập code")
             self.spawn(self.notify_admin(f"❌ Lỗi khi nhập code: {exc}"))
         finally:
-            self._drain_queue()
             self.session_running = False
 
     async def _redeem_round(self) -> bool:
-        """Chạy 1 đợt: mỗi tab giữ 1 TK và chờ/nhận code. Trả về False nếu không chạy được."""
+        """
+        1 đợt: mỗi TK chỉ được nhập tối đa 1 code.
+        Các tab lấy TK lần lượt, code nào quét ra là tab rảnh nhập ngay.
+        """
         accounts = await store.load_accounts()
         if not accounts:
-            left = self._drain_queue()
-            if left:
+            if self.queued_codes:
                 self.spawn(
                     self.notify_admin(
                         "⚠️ Không còn tài khoản nào chờ nhập code. "
                         "Bấm '➕ Đăng ký thêm TK nhập code' để thêm TK.\n"
-                        f"🎟️ Code chưa dùng: {', '.join(left)}"
+                        f"🎟️ Code đang giữ lại: {', '.join(sorted(self.queued_codes))}"
                     )
                 )
             return False
@@ -1140,11 +1138,9 @@ class AutomationCoordinator:
         try:
             pages = await self.web_pool.get_ready_pages()
         except Exception as exc:
-            self._drain_queue()
             self.spawn(self.notify_admin(f"❌ Không dùng được trình duyệt/tab: {exc}"))
             return False
         if not pages:
-            self._drain_queue()
             self.spawn(self.notify_admin("❌ Không có tab nào sẵn sàng."))
             return False
 
@@ -1159,17 +1155,19 @@ class AutomationCoordinator:
             *[self._tab_worker(i + 1, pages[i], acc_q, stats) for i in range(n_workers)],
             return_exceptions=True,
         )
+        # Hết đợt: code còn dư coi là "cũ", chỉ code mới về sau mới kích hoạt đợt mới.
+        self.fresh_pending = 0
 
-        leftover = self._drain_queue()
+        leftover = sorted(self.queued_codes)
         if not any(stats.values()) and not leftover:
-            return True  # không có code nào được nhập, khỏi báo tổng kết
+            return True
         remaining_accounts = await store.load_accounts()
 
         lines = ["📊 TỔNG KẾT ĐỢT NHẬP CODE"]
         lines.append(f"✅ Thành công: {len(stats['success'])}")
         for acc, code in stats["success"]:
             lines.append(f"   • {acc} ← {code}")
-        lines.append(f"❌ Code lỗi/đã dùng: {len(stats['fail'])}")
+        lines.append(f"❌ Nhập thất bại (TK chờ đợt sau): {len(stats['fail'])}")
         if stats["bad_account"]:
             lines.append(
                 "🚫 TK bị web từ chối (giữ lại trong danh sách chờ): "
@@ -1179,12 +1177,12 @@ class AutomationCoordinator:
             lines.append(f"⚠️ Lỗi/không rõ kết quả: {len(stats['error'])}")
         lines.append(f"👥 TK còn chờ nhập code: {len(remaining_accounts)}")
         if leftover:
-            lines.append(f"🎟️ Code chưa dùng tới (hết TK): {', '.join(leftover)}")
+            lines.append(f"🎟️ Code còn dư (nhập ở đợt sau): {', '.join(leftover)}")
         self.spawn(self.notify_admin("\n".join(lines)))
         return True
 
     async def _next_code(self) -> Optional[Tuple[str, int]]:
-        """Lấy code kế tiếp. Nếu hàng đợi tạm hết nhưng ảnh vẫn đang quét thì chờ thêm code."""
+        """Lấy code kế tiếp. Hàng đợi tạm hết mà ảnh vẫn đang quét thì chờ code mới ra."""
         while True:
             try:
                 return self.code_q.get_nowait()
@@ -1201,9 +1199,8 @@ class AutomationCoordinator:
         stats: Dict[str, list],
     ) -> None:
         """
-        Mỗi tab nhận 1 TK. Lấy code từ hàng đợi chung nhập cho TK đó;
-        thành công thì xóa TK khỏi danh sách chờ rồi nhận TK kế tiếp,
-        code lỗi thì thử ngay code tiếp theo cho cùng TK.
+        Mỗi lượt: lấy 1 TK -> chờ 1 code -> nhập đúng 1 lần -> sang TK kế tiếp.
+        Thành công: xóa TK. Thất bại: giữ TK, chờ đợt sau.
         """
         while True:
             try:
@@ -1211,61 +1208,57 @@ class AutomationCoordinator:
             except asyncio.QueueEmpty:
                 return
 
-            while True:
-                item = await self._next_code()
-                if item is None:
-                    return  # hết code, TK này vẫn giữ nguyên trong danh sách chờ
-                code, attempt = item
+            item = await self._next_code()
+            if item is None:
+                return  # hết code và không còn ảnh nào đang quét, TK giữ nguyên
+            code, attempt = item
 
-                status, note = await self.web_pool.submit_fast(page, code, account)
-                self.spawn(store.insert_scan_log(account, code, f"[{status}] {note}"))
+            status, note = await self.web_pool.submit_fast(page, code, account)
+            self.spawn(store.insert_scan_log(account, code, f"[{status}] {note}"))
 
-                if status == "success":
-                    self.used_codes.add(code)
-                    self.queued_codes.discard(code)
-                    stats["success"].append((account, code))
-                    self.spawn(store.remove_account(account))
-                    self.spawn(
-                        self.notify_admin(
-                            f"✅ THÀNH CÔNG [Tab {tab_no}]\n"
-                            f"• Tài khoản: {account}\n"
-                            f"• Mã code: {code}\n"
-                            f"• Web báo: {note}\n"
-                            f"→ Đã xóa TK này khỏi danh sách chờ nhập code."
-                        )
+            if status == "success":
+                self.used_codes.add(code)
+                self.queued_codes.discard(code)
+                stats["success"].append((account, code))
+                self.spawn(store.remove_account(account))
+                self.spawn(
+                    self.notify_admin(
+                        f"✅ THÀNH CÔNG [Tab {tab_no}]\n"
+                        f"• Tài khoản: {account}\n"
+                        f"• Mã code: {code}\n"
+                        f"• Web báo: {note}\n"
+                        f"→ Đã xóa TK này khỏi danh sách chờ nhập code."
                     )
-                    break  # sang TK kế tiếp
+                )
 
-                if status == "fail":
-                    self.used_codes.add(code)
-                    self.queued_codes.discard(code)
-                    stats["fail"].append((account, code, note))
-                    self.spawn(
-                        self.notify_admin(
-                            f"❌ THẤT BẠI [Tab {tab_no}]\n"
-                            f"• Tài khoản: {account}\n"
-                            f"• Mã code: {code}\n"
-                            f"• Web báo: {note}\n"
-                            f"→ Thử code kế tiếp cho TK này."
-                        )
+            elif status == "fail":
+                self.used_codes.add(code)
+                self.queued_codes.discard(code)
+                stats["fail"].append((account, code, note))
+                self.spawn(
+                    self.notify_admin(
+                        f"❌ THẤT BẠI [Tab {tab_no}]\n"
+                        f"• Tài khoản: {account}\n"
+                        f"• Mã code: {code}\n"
+                        f"• Web báo: {note}\n"
+                        f"→ TK giữ lại, chờ đợt code sau."
                     )
-                    continue  # code hỏng, thử code kế tiếp cho cùng TK
+                )
 
-                if status == "bad_account":
-                    self.code_q.put_nowait((code, attempt))  # không đốt code, trả lại cho TK khác
-                    stats["bad_account"].append(account)
-                    self.spawn(
-                        self.notify_admin(
-                            f"🚫 [Tab {tab_no}] Web từ chối TK {account}: {note}\n"
-                            f"→ Giữ TK trong danh sách chờ, code {code} chuyển cho TK khác."
-                        )
+            elif status == "bad_account":
+                self.code_q.put_nowait((code, attempt))  # không đốt code, trả lại cho TK khác
+                stats["bad_account"].append(account)
+                self.spawn(
+                    self.notify_admin(
+                        f"🚫 [Tab {tab_no}] Web từ chối TK {account}: {note}\n"
+                        f"→ Giữ TK trong danh sách chờ, code {code} chuyển cho TK khác."
                     )
-                    break  # sang TK kế tiếp
+                )
 
-                # status == "error"
+            else:  # error
                 stats["error"].append((account, code, note))
                 if attempt < 1:
-                    self.code_q.put_nowait((code, attempt + 1))
+                    self.code_q.put_nowait((code, attempt + 1))  # thử lại 1 lần với TK khác
                 else:
                     self.used_codes.add(code)
                     self.queued_codes.discard(code)
@@ -1275,6 +1268,10 @@ class AutomationCoordinator:
                         f"• TK: {account}\n• Code: {code}\n• Ghi chú: {note}"
                     )
                 )
+                try:  # làm mới tab để lần sau không bị kẹt popup cũ
+                    await page.goto(self.web_pool.url, wait_until="domcontentloaded", timeout=30000)
+                except Exception:
+                    pass
 
 
 # ==============================================================================
