@@ -42,6 +42,7 @@ TARGET_URL = os.getenv("TARGET_URL", "https://code8k8k.vip/")        # trang nh�
 V79_URL = os.getenv("V79_URL", "https://v79code.com/")               # trang nhập code V79
 NUM_TABS = int(os.getenv("NUM_TABS", "12"))                          # số tab 8KBET
 NUM_TABS_V79 = int(os.getenv("NUM_TABS_V79", "8"))                   # số tab V79
+V79_REFRESH_SEC = int(os.getenv("V79_REFRESH_SEC", "300"))           # V79: cứ N giây tải lại các tab đang rảnh để Cloudflare xác minh mới (0 = tắt)
 GAMES = {"8k": "8KBET", "v79": "V79"}
 
 # Video: bot tải dần từng đoạn xuống đĩa (không giữ video trong RAM), cứ có thêm dữ liệu là
@@ -1156,6 +1157,8 @@ class CodeWebPool:
         self._context: Optional[BrowserContext] = None
         self._pages: List[Page] = []
         self._lock = asyncio.Lock()
+        self._busy: Set[int] = set()                       # tab đang nhập code (không được tải lại)
+        self._refresh_task: Optional[asyncio.Task] = None
 
     def ready_count(self) -> int:
         return len([p for p in self._pages if not p.is_closed()])
@@ -1188,6 +1191,28 @@ class CodeWebPool:
                 self._pages.append(await self._context.new_page())
             await asyncio.gather(*[self._goto_site(p) for p in self._pages])
             logger.info("[%s] Đã mở sẵn %d tab tới %s", self.kind, len(self._pages), self.url)
+            if self.kind == "v79" and V79_REFRESH_SEC > 0 and (self._refresh_task is None or self._refresh_task.done()):
+                self._refresh_task = asyncio.create_task(self._refresh_loop())
+
+    async def _reload_one(self, page: Page) -> None:
+        try:
+            if page.is_closed() or id(page) in self._busy:
+                return
+            await page.reload(wait_until="domcontentloaded", timeout=30000)
+        except Exception:
+            try:
+                if not page.is_closed() and id(page) not in self._busy:
+                    await page.goto(self.url, wait_until="domcontentloaded", timeout=30000)
+            except Exception as exc:
+                logger.warning("[%s] Không tải lại được 1 tab: %s", self.kind, exc)
+
+    async def _refresh_loop(self) -> None:
+        """Token Cloudflare hết hạn sau vài phút: cứ V79_REFRESH_SEC giây tải lại các tab đang rảnh để tự xác minh mới."""
+        while True:
+            await asyncio.sleep(V79_REFRESH_SEC)
+            pages = [p for p in self._pages if not p.is_closed()]
+            await asyncio.gather(*[self._reload_one(p) for p in pages], return_exceptions=True)
+            logger.info("[%s] Đã tải lại %d tab để xác minh Cloudflare mới", self.kind, len(pages))
 
     async def get_ready_pages(self) -> List[Page]:
         # Trình duyệt đang chạy thì dùng luôn các tab hiện có (tab lạc trang sẽ tự về trang nhập code khi nhập),
@@ -1211,6 +1236,12 @@ class CodeWebPool:
                 return False
             if not st.get("has") or st.get("token"):
                 return True
+            try:  # ô Cloudflare hiện "Thành công!" cũng tính là đã xác minh
+                ft = await page.frame_locator('iframe[src*="challenges.cloudflare.com"]').locator("body").inner_text(timeout=300)
+                if re.search(r"thành công|success", ft or "", re.I):
+                    return True
+            except Exception:
+                pass
             now = time.monotonic()
             if now - last_click > 3.0:  # nếu Cloudflare đòi bấm ô tick thì thử bấm (không được thì thôi)
                 last_click = now
@@ -1231,6 +1262,7 @@ class CodeWebPool:
 
     async def submit_fast(self, page: Page, code: str, account: str) -> Tuple[str, str]:
         """Trả về (trạng_thái, nội_dung_thông_báo). Trạng thái: success | fail | bad_account | error."""
+        self._busy.add(id(page))
         try:
             if page.is_closed():
                 return "error", "Tab đã bị đóng."
@@ -1238,7 +1270,16 @@ class CodeWebPool:
                 await page.goto(self.url, wait_until="domcontentloaded", timeout=30000)
             verified = True
             if self.kind == "v79":
+                # Chỉ nhập code khi Cloudflare báo "Thành công!". Chưa xong thì tải lại tab 1 lần để xác minh lại.
                 verified = await self._wait_turnstile(page)
+                if not verified:
+                    try:
+                        await page.reload(wait_until="domcontentloaded", timeout=30000)
+                    except Exception:
+                        await page.goto(self.url, wait_until="domcontentloaded", timeout=30000)
+                    verified = await self._wait_turnstile(page, timeout=25.0)
+                if not verified:
+                    return "error", "Cloudflare chưa báo «Thành công» nên CHƯA nhập code (tab sẽ thử xác minh lại)."
             note = await page.evaluate(self._js, [code, account])
             if self.kind == "v79":
                 await self._reset_turnstile(page)
@@ -1248,8 +1289,13 @@ class CodeWebPool:
             return classify_result(note), note
         except Exception as exc:
             return "error", f"Lỗi thao tác trình duyệt: {exc}"
+        finally:
+            self._busy.discard(id(page))
 
     async def close(self) -> None:
+        if self._refresh_task:
+            self._refresh_task.cancel()
+            self._refresh_task = None
         async with self._lock:
             if self._context:
                 try:
