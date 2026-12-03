@@ -41,7 +41,7 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "9220244280"))
 TARGET_URL = os.getenv("TARGET_URL", "https://code8k8k.vip/")        # trang nhập code 8KBET
 V79_URL = os.getenv("V79_URL", "https://v79code.com/")               # trang nhập code V79
 NUM_TABS = int(os.getenv("NUM_TABS", "12"))                          # số tab 8KBET
-NUM_TABS_V79 = int(os.getenv("NUM_TABS_V79", "8"))                   # số tab V79
+NUM_TABS_V79 = int(os.getenv("NUM_TABS_V79", "4"))                   # số tab V79
 V79_REFRESH_SEC = int(os.getenv("V79_REFRESH_SEC", "300"))           # V79: cứ N giây tải lại các tab đang rảnh để Cloudflare xác minh mới (0 = tắt)
 GAMES = {"8k": "8KBET", "v79": "V79"}
 
@@ -1160,8 +1160,7 @@ class CodeWebPool:
         self._busy: Set[int] = set()                       # tab đang nhập code (không được tải lại)
         self._refresh_task: Optional[asyncio.Task] = None
         self._dialogs: Dict[int, str] = {}                 # nội dung hộp thoại alert() của từng tab
-        self._last_debug = 0.0
-        self._debug: Optional[Tuple[bytes, str]] = None    # (ảnh chụp tab, chữ trên trang) khi không bắt được thông báo
+        self.notify = None                                 # hàm gửi tin về admin (gắn từ bên ngoài)
 
     def ready_count(self) -> int:
         return len([p for p in self._pages if not p.is_closed()])
@@ -1196,6 +1195,8 @@ class CodeWebPool:
                 self._pages.append(pg)
             await asyncio.gather(*[self._goto_site(p) for p in self._pages])
             logger.info("[%s] Đã mở sẵn %d tab tới %s", self.kind, len(self._pages), self.url)
+            if self.kind == "v79":
+                asyncio.ensure_future(self._verify_all("vừa mở tab"))
             if self.kind == "v79" and V79_REFRESH_SEC > 0 and (self._refresh_task is None or self._refresh_task.done()):
                 self._refresh_task = asyncio.create_task(self._refresh_loop())
 
@@ -1210,22 +1211,6 @@ class CodeWebPool:
                 pass
 
         page.on("dialog", lambda d: asyncio.ensure_future(on_dialog(d)))
-
-    def take_debug(self) -> Optional[Tuple[bytes, str]]:
-        d, self._debug = self._debug, None
-        return d
-
-    async def _capture_debug(self, page: Page) -> None:
-        now = time.monotonic()
-        if now - self._last_debug < 45:
-            return
-        self._last_debug = now
-        try:
-            shot = await page.screenshot(type="jpeg", quality=60)
-            txt = await page.evaluate(r"() => (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 500)")
-            self._debug = (shot, str(txt))
-        except Exception:
-            pass
 
     _V79_LINES_JS = r"""() => (document.body.innerText || '').split('\n').map(s => s.trim()).filter(Boolean)"""
 
@@ -1318,7 +1303,6 @@ class CodeWebPool:
                 await page.evaluate(self._V79_CLOSE_JS)
                 return str(t)
             await asyncio.sleep(0.05)
-        await self._capture_debug(page)
         return ""
 
     async def _reload_one(self, page: Page) -> None:
@@ -1340,6 +1324,7 @@ class CodeWebPool:
             pages = [p for p in self._pages if not p.is_closed()]
             await asyncio.gather(*[self._reload_one(p) for p in pages], return_exceptions=True)
             logger.info("[%s] Đã tải lại %d tab để xác minh Cloudflare mới", self.kind, len(pages))
+            await self._verify_all("tải lại định kỳ")
 
     async def get_ready_pages(self) -> List[Page]:
         # Trình duyệt đang chạy thì dùng luôn các tab hiện có (tab lạc trang sẽ tự về trang nhập code khi nhập),
@@ -1352,9 +1337,50 @@ class CodeWebPool:
         return [p for p in self._pages if not p.is_closed()]
 
     # ---- Cloudflare Turnstile ("Đang xác minh...") của trang V79 ----
+    async def _click_turnstile(self, page: Page) -> None:
+        """Bấm chuột thật vào ô vuông trong khung Cloudflare (ô nằm bên trái khung)."""
+        try:
+            el = await page.query_selector('iframe[src*="challenges.cloudflare.com"]')
+            if not el:
+                return
+            await el.scroll_into_view_if_needed(timeout=1500)
+            bb = await el.bounding_box()
+            if bb and bb["width"] > 20:
+                await page.mouse.click(bb["x"] + min(30.0, bb["width"] / 4), bb["y"] + bb["height"] / 2)
+                return
+        except Exception:
+            pass
+        try:
+            await page.frame_locator('iframe[src*="challenges.cloudflare.com"]').locator("input[type=checkbox], label, body").first.click(timeout=800)
+        except Exception:
+            pass
+
+    async def _verify_all(self, reason: str) -> None:
+        """Cho từng tab tự xác minh (bấm ô nếu cần) rồi báo admin tab nào đã xác minh thành công."""
+        pages = [p for p in self._pages if not p.is_closed()]
+
+        async def one(i: int, p: Page):
+            if id(p) in self._busy:
+                return i, None
+            return i, await self._wait_turnstile(p, timeout=40.0)
+
+        res = await asyncio.gather(*[one(i + 1, p) for i, p in enumerate(pages)], return_exceptions=True)
+        lines = []
+        for r in res:
+            if isinstance(r, Exception):
+                continue
+            i, ok = r
+            lines.append(f"Tab {i}: " + ("⏳ đang nhập code" if ok is None else "✅ đã xác minh thành công" if ok else "❌ chưa xác minh được"))
+        if self.notify and lines:
+            try:
+                await self.notify(f"🔐 Cloudflare ({reason}):\n" + "\n".join(lines))
+            except Exception:
+                pass
+
     async def _wait_turnstile(self, page: Page, timeout: float = 20.0) -> bool:
         """Chờ Cloudflare xác minh xong (có token). Tab được mở sẵn nên thường đã xong từ trước."""
-        deadline = time.monotonic() + timeout
+        t_start = time.monotonic()
+        deadline = t_start + timeout
         last_click = 0.0
         while time.monotonic() < deadline:
             try:
@@ -1370,13 +1396,9 @@ class CodeWebPool:
             except Exception:
                 pass
             now = time.monotonic()
-            if now - last_click > 3.0:  # nếu Cloudflare đòi bấm ô tick thì thử bấm (không được thì thôi)
+            if now - last_click > 4.0 and now - t_start > 3.0:  # tự xác minh không được -> bấm ô «Xác minh bạn là con người»
                 last_click = now
-                try:
-                    fl = page.frame_locator('iframe[src*="challenges.cloudflare.com"]')
-                    await fl.locator("input[type=checkbox], label, body").first.click(timeout=700)
-                except Exception:
-                    pass
+                await self._click_turnstile(page)
             await asyncio.sleep(0.15)
         return False
 
@@ -1450,6 +1472,7 @@ class AutomationCoordinator:
         url = V79_URL if game == "v79" else TARGET_URL
         tabs = NUM_TABS_V79 if game == "v79" else NUM_TABS
         self.web_pool = CodeWebPool(url, game, tabs, self.host)
+        self.web_pool.notify = self.notify
         self.lanes: Dict[str, "AutomationCoordinator"] = {game: self}
         self.tele_client: Optional[TelegramClient] = None
         self.login_state: Dict[str, object] = {}
@@ -1483,16 +1506,6 @@ class AutomationCoordinator:
     async def notify(self, text: str) -> None:
         """Gửi admin, có gắn nhãn game ([8KBET] / [V79])."""
         await self.notify_admin(self.tag + text)
-
-    async def send_debug(self, dbg: Tuple[bytes, str]) -> None:
-        """Gửi admin ảnh chụp tab lúc không bắt được thông báo để biết trang đang hiện gì."""
-        shot, txt = dbg
-        try:
-            await self.bot_app.bot.send_photo(
-                chat_id=ADMIN_ID, photo=shot, caption=(self.tag + "Ảnh tab lúc không bắt được thông báo.\nChữ trên trang: " + txt)[:1000]
-            )
-        except Exception as exc:
-            logger.error("Không gửi được ảnh debug: %s", exc)
 
     async def warm_up_tabs(self) -> None:
         try:
@@ -2086,9 +2099,6 @@ class AutomationCoordinator:
             ep = self.cancel_epoch
 
             status, note = await self.web_pool.submit_fast(page, code, account)
-            dbg = self.web_pool.take_debug()
-            if dbg:
-                self.spawn(self.send_debug(dbg))
 
             # 8KBET: web báo "Mã CODE sai" -> nhiều khả năng OCR nhầm ký tự giống nhau, thử các cách sửa
             # (V79 đọc thẳng từ chữ nên không cần)
