@@ -1159,6 +1159,9 @@ class CodeWebPool:
         self._lock = asyncio.Lock()
         self._busy: Set[int] = set()                       # tab đang nhập code (không được tải lại)
         self._refresh_task: Optional[asyncio.Task] = None
+        self._dialogs: Dict[int, str] = {}                 # nội dung hộp thoại alert() của từng tab
+        self._last_debug = 0.0
+        self._debug: Optional[Tuple[bytes, str]] = None    # (ảnh chụp tab, chữ trên trang) khi không bắt được thông báo
 
     def ready_count(self) -> int:
         return len([p for p in self._pages if not p.is_closed()])
@@ -1188,11 +1191,135 @@ class CodeWebPool:
 
             self._pages = [p for p in self._pages if not p.is_closed()]
             while len(self._pages) < self.num_tabs:
-                self._pages.append(await self._context.new_page())
+                pg = await self._context.new_page()
+                self._hook(pg)
+                self._pages.append(pg)
             await asyncio.gather(*[self._goto_site(p) for p in self._pages])
             logger.info("[%s] Đã mở sẵn %d tab tới %s", self.kind, len(self._pages), self.url)
             if self.kind == "v79" and V79_REFRESH_SEC > 0 and (self._refresh_task is None or self._refresh_task.done()):
                 self._refresh_task = asyncio.create_task(self._refresh_loop())
+
+    def _hook(self, page: Page) -> None:
+        """Bắt hộp thoại alert()/confirm() của trang (Playwright mặc định tự đóng và làm mất nội dung)."""
+
+        async def on_dialog(d) -> None:
+            self._dialogs[id(page)] = d.message or ""
+            try:
+                await d.accept()
+            except Exception:
+                pass
+
+        page.on("dialog", lambda d: asyncio.ensure_future(on_dialog(d)))
+
+    def take_debug(self) -> Optional[Tuple[bytes, str]]:
+        d, self._debug = self._debug, None
+        return d
+
+    async def _capture_debug(self, page: Page) -> None:
+        now = time.monotonic()
+        if now - self._last_debug < 45:
+            return
+        self._last_debug = now
+        try:
+            shot = await page.screenshot(type="jpeg", quality=60)
+            txt = await page.evaluate(r"() => (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 500)")
+            self._debug = (shot, str(txt))
+        except Exception:
+            pass
+
+    _V79_LINES_JS = r"""() => (document.body.innerText || '').split('\n').map(s => s.trim()).filter(Boolean)"""
+
+    _V79_READ_JS = r"""
+    ([before, useDiff]) => {
+      const vis = el => !!(el && (el.offsetParent || el.getClientRects().length));
+      const sel = '.swal2-popup, [role=dialog], [role=alert], .modal.show, .ant-modal-content, .van-dialog, .toast-body, .Toastify__toast, .toast, .notification, .message, .msg, [class*=toast], [class*=popup], [class*=modal], [class*=notice]';
+      const confirmBtns = [...document.querySelectorAll('button, [role=button], a, div, span')]
+        .filter(e => vis(e) && /^xác nhận$/i.test((e.innerText || '').normalize('NFC').trim()));
+      if (confirmBtns.length) {
+        let n = confirmBtns[confirmBtns.length - 1];
+        for (let i = 0; i < 8 && n.parentElement; i++) {
+          n = n.parentElement;
+          const lines = n.innerText.split('\n').map(s => s.trim()).filter(s => s && !/^(xác nhận|×|x)$/i.test(s));
+          if (lines.length) return lines.join(' | ');
+        }
+      }
+      const els = [...document.querySelectorAll(sel)].filter(vis);
+      for (let i = els.length - 1; i >= 0; i--) {
+        const t = els[i].innerText.split('\n').map(s => s.trim())
+          .filter(s => s && !/^(ok|đóng|close|×|x)$/i.test(s)).join(' | ');
+        if (t) return t;
+      }
+      if (useDiff) {
+        const b = new Set(before);
+        const KEY = /thành công|thất bại|không|sai|hết|đã|lỗi|invalid|success|fail|error|expired|chúc mừng|nhận|tài khoản|mã code/i;
+        const l = (document.body.innerText || '').split('\n').map(s => s.trim())
+          .filter(s => s && !b.has(s) && s.length < 300 && KEY.test(s));
+        if (l.length) return l.join(' | ');
+      }
+      return null;
+    }
+    """
+
+    _V79_CLOSE_JS = r"""
+    () => {
+      const vis = el => !!(el && (el.offsetParent || el.getClientRects().length));
+      const cf = [...document.querySelectorAll('button, [role=button], a, div, span')]
+        .filter(e => vis(e) && /^xác nhận$/i.test((e.innerText || '').normalize('NFC').trim()));
+      const b = cf.length ? cf[cf.length - 1] : (document.querySelector('.swal2-confirm') ||
+        [...document.querySelectorAll('[role=dialog] button, .modal.show button, .van-dialog button, .ant-modal-content button')]
+          .filter(vis).find(x => /^(ok|đóng|close|xác nhận)$/i.test((x.innerText || '').trim())));
+      if (b) b.click();
+    }
+    """
+
+    async def _fill_v79(self, page: Page, code: str, account: str) -> None:
+        async def fill(rx: str, idx: int, value: str) -> None:
+            try:
+                await page.get_by_placeholder(re.compile(rx, re.I)).first.fill(value, timeout=2500)
+            except Exception:
+                await page.locator("input[type=text], input:not([type])").nth(idx).fill(value, timeout=2500)
+
+        await fill(r"code|mã", 0, code)
+        await fill(r"tài khoản|tai khoan|account", 1, account)
+
+    async def _click_v79(self, page: Page) -> bool:
+        rx = re.compile(r"kiểm tra ngay", re.I)
+        for loc in (page.get_by_role("button", name=rx), page.get_by_text(rx)):
+            try:
+                await loc.last.click(timeout=2500)
+                return True
+            except Exception:
+                continue
+        try:
+            return bool(await page.evaluate(
+                r"""() => { const c = [...document.querySelectorAll('button, [role=button], a, div, span')]
+                  .filter(e => { const t = (e.innerText || '').normalize('NFC').trim(); return t.length < 30 && /kiểm tra ngay/i.test(t); });
+                  const b = c[c.length - 1]; if (b) { b.click(); return true; } return false; }"""
+            ))
+        except Exception:
+            return False
+
+    async def _submit_v79(self, page: Page, code: str, account: str) -> str:
+        """Nhập bằng thao tác thật của Playwright (gõ + bấm chuột), rồi chờ thông báo (popup / alert / chữ mới)."""
+        pid = id(page)
+        self._dialogs.pop(pid, None)
+        await page.evaluate(self._V79_CLOSE_JS)
+        await self._fill_v79(page, code, account)
+        before = await page.evaluate(self._V79_LINES_JS)
+        if not await self._click_v79(page):
+            return "Không tìm thấy nút KIỂM TRA NGAY"
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 10.0:
+            d = self._dialogs.pop(pid, None)
+            if d:
+                return d
+            t = await page.evaluate(self._V79_READ_JS, [before, time.monotonic() - t0 > 1.5])
+            if t:
+                await page.evaluate(self._V79_CLOSE_JS)
+                return str(t)
+            await asyncio.sleep(0.05)
+        await self._capture_debug(page)
+        return ""
 
     async def _reload_one(self, page: Page) -> None:
         try:
@@ -1280,7 +1407,10 @@ class CodeWebPool:
                     verified = await self._wait_turnstile(page, timeout=25.0)
                 if not verified:
                     return "error", "Cloudflare chưa báo «Thành công» nên CHƯA nhập code (tab sẽ thử xác minh lại)."
-            note = await page.evaluate(self._js, [code, account])
+            if self.kind == "v79":
+                note = await self._submit_v79(page, code, account)
+            else:
+                note = await page.evaluate(self._js, [code, account])
             if self.kind == "v79":
                 await self._reset_turnstile(page)
             if not note:
@@ -1353,6 +1483,16 @@ class AutomationCoordinator:
     async def notify(self, text: str) -> None:
         """Gửi admin, có gắn nhãn game ([8KBET] / [V79])."""
         await self.notify_admin(self.tag + text)
+
+    async def send_debug(self, dbg: Tuple[bytes, str]) -> None:
+        """Gửi admin ảnh chụp tab lúc không bắt được thông báo để biết trang đang hiện gì."""
+        shot, txt = dbg
+        try:
+            await self.bot_app.bot.send_photo(
+                chat_id=ADMIN_ID, photo=shot, caption=(self.tag + "Ảnh tab lúc không bắt được thông báo.\nChữ trên trang: " + txt)[:1000]
+            )
+        except Exception as exc:
+            logger.error("Không gửi được ảnh debug: %s", exc)
 
     async def warm_up_tabs(self) -> None:
         try:
@@ -1946,6 +2086,9 @@ class AutomationCoordinator:
             ep = self.cancel_epoch
 
             status, note = await self.web_pool.submit_fast(page, code, account)
+            dbg = self.web_pool.take_debug()
+            if dbg:
+                self.spawn(self.send_debug(dbg))
 
             # 8KBET: web báo "Mã CODE sai" -> nhiều khả năng OCR nhầm ký tự giống nhau, thử các cách sửa
             # (V79 đọc thẳng từ chữ nên không cần)
@@ -1961,8 +2104,9 @@ class AutomationCoordinator:
             self.spawn(store.insert_scan_log(account, code, f"[{self.game}][{status}] {note}"))
 
             icon = {"success": "✅", "fail": "❌", "bad_account": "🚫"}.get(status, "⚠️")
+            label = {"success": "THÀNH CÔNG", "fail": "THẤT BẠI", "bad_account": "LỖI TÀI KHOẢN"}.get(status, "CHƯA RÕ / LỖI")
             fix = f"\n↪ OCR đọc {orig}, đã tự sửa ký tự nhầm" if code != orig else ""
-            self.spawn(self.notify(f"{icon} {account} ← {code}\n{note}{fix}"))
+            self.spawn(self.notify(f"{icon} {label}\n👤 Tài khoản: {account}\n🎟️ Mã code: {code}\n📝 Ghi chú: {note}{fix}"))
 
             if status == "success":
                 self.used_codes.update((orig, code))
