@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import json
 import logging
 import os
 import re
@@ -1160,6 +1161,8 @@ class CodeWebPool:
         self._busy: Set[int] = set()                       # tab đang nhập code (không được tải lại)
         self._refresh_task: Optional[asyncio.Task] = None
         self._dialogs: Dict[int, str] = {}                 # nội dung hộp thoại alert() của từng tab
+        self._resp: Dict[int, str] = {}                    # phản hồi API gần nhất của từng tab (sau khi bấm kiểm tra)
+        self._dbg: Dict[int, str] = {}                     # chữ chẩn đoán khi không bắt được thông báo
         self.notify = None                                 # hàm gửi tin về admin (gắn từ bên ngoài)
 
     def ready_count(self) -> int:
@@ -1211,6 +1214,61 @@ class CodeWebPool:
                 pass
 
         page.on("dialog", lambda d: asyncio.ensure_future(on_dialog(d)))
+
+        async def on_resp(r) -> None:
+            # Lấy thẳng phản hồi API của trang (bỏ qua Cloudflare): đáng tin hơn việc dò popup trên giao diện
+            try:
+                req = r.request
+                if req.resource_type not in ("fetch", "xhr"):
+                    return
+                host = urlparse(r.url).hostname or ""
+                if "cloudflare" in host:
+                    return
+                low = r.url.lower()
+                if req.method not in ("POST", "PUT") and not ("code" in low or "check" in low):
+                    return
+                self._resp[id(page)] = f"{r.status} {(await r.text())[:600]}"
+            except Exception:
+                pass
+
+        page.on("response", lambda r: asyncio.ensure_future(on_resp(r)))
+
+    @staticmethod
+    def _api_message(raw: str) -> str:
+        status, _, body = raw.partition(" ")
+
+        def find(o):
+            if isinstance(o, dict):
+                for k in ("message", "msg", "error", "errorMessage", "detail", "description"):
+                    v = o.get(k)
+                    if isinstance(v, str) and v.strip():
+                        return v.strip()
+                for v in o.values():
+                    r = find(v)
+                    if r:
+                        return r
+            elif isinstance(o, list):
+                for v in o:
+                    r = find(v)
+                    if r:
+                        return r
+            return None
+
+        try:
+            m = find(json.loads(body))
+            if m:
+                return m
+        except Exception:
+            pass
+        return f"[API {status}] {body[:200]}"
+
+    _V79_DBG_JS = r"""
+    () => ({
+      c: [...document.querySelectorAll('input')].filter(i => i.type !== 'hidden' && i.name !== 'cf-turnstile-response').map(i => i.value),
+      tok: ((document.querySelector('[name="cf-turnstile-response"]') || {}).value || '').length,
+      t: (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 300)
+    })
+    """
 
     _V79_LINES_JS = r"""() => (document.body.innerText || '').split('\n').map(s => s.trim()).filter(Boolean)"""
 
@@ -1291,18 +1349,33 @@ class CodeWebPool:
         await page.evaluate(self._V79_CLOSE_JS)
         await self._fill_v79(page, code, account)
         before = await page.evaluate(self._V79_LINES_JS)
+        self._resp.pop(pid, None)
         if not await self._click_v79(page):
             return "Không tìm thấy nút KIỂM TRA NGAY"
         t0 = time.monotonic()
-        while time.monotonic() - t0 < 10.0:
+        resp: Optional[str] = None
+        resp_t = 0.0
+        while time.monotonic() - t0 < 15.0:
+            now = time.monotonic()
             d = self._dialogs.pop(pid, None)
             if d:
                 return d
-            t = await page.evaluate(self._V79_READ_JS, [before, time.monotonic() - t0 > 1.5])
+            t = await page.evaluate(self._V79_READ_JS, [before, now - t0 > 1.5])
             if t:
                 await page.evaluate(self._V79_CLOSE_JS)
                 return str(t)
+            r = self._resp.pop(pid, None)
+            if r and resp is None:
+                resp, resp_t = r, now
+            if resp is not None and now - resp_t > 1.2:  # đã có phản hồi API mà popup không đọc được -> lấy chữ từ API
+                await page.evaluate(self._V79_CLOSE_JS)
+                return self._api_message(resp)
             await asyncio.sleep(0.05)
+        try:  # không thấy gì: ghi lại giá trị 2 ô, token CF và chữ trên trang (chữ thôi, không chụp ảnh)
+            i = await page.evaluate(self._V79_DBG_JS)
+            self._dbg[pid] = f" | ô nhập: {i.get('c')} | token CF: {i.get('tok')} ký tự | chữ trên trang: {i.get('t')}"
+        except Exception:
+            pass
         return ""
 
     async def _reload_one(self, page: Page) -> None:
@@ -1437,7 +1510,7 @@ class CodeWebPool:
                 await self._reset_turnstile(page)
             if not note:
                 extra = "" if verified else " (Cloudflare chưa xác minh xong)"
-                return "error", "Không bắt được thông báo (hết thời gian chờ)." + extra
+                return "error", "Không bắt được thông báo (hết thời gian chờ)." + extra + self._dbg.pop(id(page), "")
             return classify_result(note), note
         except Exception as exc:
             return "error", f"Lỗi thao tác trình duyệt: {exc}"
