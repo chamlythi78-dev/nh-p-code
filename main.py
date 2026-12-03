@@ -8,6 +8,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 
 import cv2
 import numpy as np
@@ -28,15 +29,20 @@ from telethon.errors import AuthKeyDuplicatedError, SessionPasswordNeededError, 
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
+from telethon.tl.types import MessageEntitySpoiler
 
 # ==============================================================================
 # CẤU HÌNH (đặt qua biến môi trường, KHÔNG ghi token vào code)
 # Nhóm theo dõi KHÔNG còn nằm trong code: thêm/sửa/xóa trực tiếp trong bot (nút "Nhóm theo dõi").
+# Bot hỗ trợ 2 game: 8KBET (quét ảnh/video/chữ) và V79 (code 6 ký tự nằm trong chữ ẩn/spoiler).
 # ==============================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "9220244280"))
-TARGET_URL = os.getenv("TARGET_URL", "https://code8k8k.vip/")
-NUM_TABS = int(os.getenv("NUM_TABS", "12"))
+TARGET_URL = os.getenv("TARGET_URL", "https://code8k8k.vip/")        # trang nhập code 8KBET
+V79_URL = os.getenv("V79_URL", "https://v79code.com/")               # trang nhập code V79
+NUM_TABS = int(os.getenv("NUM_TABS", "12"))                          # số tab 8KBET
+NUM_TABS_V79 = int(os.getenv("NUM_TABS_V79", "8"))                   # số tab V79
+GAMES = {"8k": "8KBET", "v79": "V79"}
 
 # Video: bot tải dần từng đoạn xuống đĩa (không giữ video trong RAM), cứ có thêm dữ liệu là
 # chụp khung hình để quét code ngay.
@@ -62,7 +68,7 @@ logging.basicConfig(
 logger = logging.getLogger("CodeScannerBotPG")
 
 # ------------------------------------------------------------------------------
-# ĐỊNH DẠNG CODE: ĐÚNG 8 KÝ TỰ, CHỈ CHỮ + SỐ (phân biệt hoa/thường), KHÔNG dấu/ký tự đặc biệt.
+# ĐỊNH DẠNG CODE 8KBET: ĐÚNG 8 KÝ TỰ, CHỈ CHỮ + SỐ (phân biệt hoa/thường), KHÔNG dấu/ký tự đặc biệt.
 # Code của 8KBet bắt đầu bằng "8K" + 6 ký tự (vd 8KJyaid0). OCR hay đọc nhầm 8K thành BK/8k nên
 # cho phép khi nhận diện rồi chuẩn hóa về "8K". Nếu sau này đổi định dạng thì sửa 2 dòng dưới.
 # ------------------------------------------------------------------------------
@@ -162,6 +168,47 @@ def normalize_group_link(text: str) -> Optional[str]:
     return None
 
 
+# ------------------------------------------------------------------------------
+# V79: code gồm ĐÚNG 6 chữ/số, nằm trong chữ ẩn (spoiler) của tin nhắn. Telegram vẫn gửi chữ thật
+# trong tin nên bot đọc thẳng, không cần "bấm" để hiện.
+# ------------------------------------------------------------------------------
+_URL_RE = re.compile(r"https?://\S+|\b[\w-]+\.(?:com|vip|net|org|me|vn|io|site|app)\b", re.I)
+
+
+def is_v79_text(*texts: str) -> bool:
+    return any("v79" in (t or "").lower() for t in texts)
+
+
+def v79_spoiler_parts(msg) -> List[str]:
+    try:
+        return [t for _e, t in msg.get_entities_text(MessageEntitySpoiler)]
+    except Exception:
+        return []
+
+
+def parse_v79_codes(parts: List[str], text: str) -> List[str]:
+    found: List[str] = []
+    seen: Set[str] = set()
+
+    def add(tok: str) -> None:
+        if tok not in seen:
+            seen.add(tok)
+            found.append(tok)
+
+    for part in parts:  # ưu tiên chữ ẩn: mọi cụm 6 ký tự đều là code
+        for tok in re.split(r"[^A-Za-z0-9]+", part):
+            if len(tok) == 6:
+                add(tok)
+    if found:
+        return found
+    # Không có chữ ẩn: lấy cụm 6 ký tự IN HOA có cả chữ lẫn số, bỏ qua link/tên miền (HOTV79.COM...)
+    clean = _URL_RE.sub(" ", text or "")
+    for tok in re.split(r"[^A-Za-z0-9]+", clean):
+        if len(tok) == 6 and tok == tok.upper() and re.search(r"\d", tok) and re.search(r"[A-Z]", tok):
+            add(tok)
+    return found
+
+
 # ==============================================================================
 # LỚP LƯU TRỮ POSTGRESQL / SQLITE
 # ==============================================================================
@@ -203,11 +250,18 @@ class PostgresStore:
                         """
                         CREATE TABLE IF NOT EXISTS code_accounts (
                             id SERIAL PRIMARY KEY,
-                            account_name TEXT UNIQUE NOT NULL,
+                            account_name TEXT NOT NULL,
+                            game TEXT NOT NULL DEFAULT '8k',
                             sort_order INTEGER NOT NULL DEFAULT 0,
                             created_at TIMESTAMPTZ DEFAULT NOW()
                         );
                         """
+                    )
+                    # Nâng cấp bảng cũ: thêm cột game, đổi ràng buộc duy nhất thành (game, tên TK)
+                    cur.execute("ALTER TABLE code_accounts ADD COLUMN IF NOT EXISTS game TEXT NOT NULL DEFAULT '8k';")
+                    cur.execute("ALTER TABLE code_accounts DROP CONSTRAINT IF EXISTS code_accounts_account_name_key;")
+                    cur.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS ux_code_accounts_game_name ON code_accounts (game, account_name);"
                     )
                     cur.execute(
                         """
@@ -245,11 +299,17 @@ class PostgresStore:
                     """
                     CREATE TABLE IF NOT EXISTS code_accounts (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        account_name TEXT UNIQUE NOT NULL,
-                        sort_order INTEGER NOT NULL DEFAULT 0
+                        account_name TEXT NOT NULL,
+                        game TEXT NOT NULL DEFAULT '8k',
+                        sort_order INTEGER NOT NULL DEFAULT 0,
+                        UNIQUE (game, account_name)
                     )
                     """
                 )
+                try:
+                    conn.execute("ALTER TABLE code_accounts ADD COLUMN game TEXT NOT NULL DEFAULT '8k'")
+                except Exception:
+                    pass
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS scan_logs (
@@ -397,22 +457,24 @@ class PostgresStore:
                 conn.execute("DELETE FROM target_groups WHERE id = ?", (gid,))
                 conn.commit()
 
-    # ------------------------------ Tài khoản nhập code ------------------------------
-    def _next_sort_order_sync(self) -> int:
+    # ------------------------------ Tài khoản nhập code (theo game) ------------------------------
+    def _next_sort_order_sync(self, game: str) -> int:
         if self.use_pg:
             with self._connect_pg() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM code_accounts;")
+                    cur.execute(
+                        "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM code_accounts WHERE game = %s;", (game,)
+                    )
                     return int(cur.fetchone()[0])
         with self._connect_sqlite() as conn:
             row = conn.execute(
-                "SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM code_accounts"
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM code_accounts WHERE game = ?", (game,)
             ).fetchone()
             return int(row["n"])
 
-    def append_accounts_sync(self, new_accounts: List[str]) -> Tuple[List[str], List[str]]:
-        """Thêm TK mới vào cuối danh sách, không xóa TK cũ."""
-        existing = self.load_accounts_sync()
+    def append_accounts_sync(self, new_accounts: List[str], game: str = "8k") -> Tuple[List[str], List[str]]:
+        """Thêm TK mới vào cuối danh sách của game, không xóa TK cũ."""
+        existing = self.load_accounts_sync(game)
         existing_set = set(existing)
         added: List[str] = []
 
@@ -425,61 +487,62 @@ class PostgresStore:
         if not added:
             return [], existing
 
-        start_order = self._next_sort_order_sync()
+        start_order = self._next_sort_order_sync(game)
         if self.use_pg:
             with self._connect_pg() as conn:
                 with conn.cursor() as cur:
                     for offset, acc in enumerate(added):
                         cur.execute(
                             """
-                            INSERT INTO code_accounts (account_name, sort_order)
-                            VALUES (%s, %s)
-                            ON CONFLICT (account_name) DO NOTHING;
+                            INSERT INTO code_accounts (account_name, game, sort_order)
+                            VALUES (%s, %s, %s)
+                            ON CONFLICT DO NOTHING;
                             """,
-                            (acc, start_order + offset),
+                            (acc, game, start_order + offset),
                         )
         else:
             with self._connect_sqlite() as conn:
                 for offset, acc in enumerate(added):
                     conn.execute(
-                        "INSERT OR IGNORE INTO code_accounts (account_name, sort_order) VALUES (?, ?)",
-                        (acc, start_order + offset),
+                        "INSERT OR IGNORE INTO code_accounts (account_name, game, sort_order) VALUES (?, ?, ?)",
+                        (acc, game, start_order + offset),
                     )
                 conn.commit()
 
-        return added, self.load_accounts_sync()
+        return added, self.load_accounts_sync(game)
 
-    def remove_account_sync(self, account: str) -> None:
+    def remove_account_sync(self, account: str, game: str = "8k") -> None:
         if self.use_pg:
             with self._connect_pg() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("DELETE FROM code_accounts WHERE account_name = %s;", (account,))
+                    cur.execute("DELETE FROM code_accounts WHERE account_name = %s AND game = %s;", (account, game))
         else:
             with self._connect_sqlite() as conn:
-                conn.execute("DELETE FROM code_accounts WHERE account_name = ?", (account,))
+                conn.execute("DELETE FROM code_accounts WHERE account_name = ? AND game = ?", (account, game))
                 conn.commit()
 
-    def clear_accounts_sync(self) -> None:
+    def clear_accounts_sync(self, game: str = "8k") -> None:
         if self.use_pg:
             with self._connect_pg() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("DELETE FROM code_accounts;")
+                    cur.execute("DELETE FROM code_accounts WHERE game = %s;", (game,))
         else:
             with self._connect_sqlite() as conn:
-                conn.execute("DELETE FROM code_accounts")
+                conn.execute("DELETE FROM code_accounts WHERE game = ?", (game,))
                 conn.commit()
 
-    def load_accounts_sync(self) -> List[str]:
+    def load_accounts_sync(self, game: str = "8k") -> List[str]:
         if self.use_pg:
             with self._connect_pg() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT account_name FROM code_accounts ORDER BY sort_order ASC, id ASC;"
+                        "SELECT account_name FROM code_accounts WHERE game = %s ORDER BY sort_order ASC, id ASC;",
+                        (game,),
                     )
                     return [str(r[0]) for r in cur.fetchall()]
         with self._connect_sqlite() as conn:
             rows = conn.execute(
-                "SELECT account_name FROM code_accounts ORDER BY sort_order ASC, id ASC"
+                "SELECT account_name FROM code_accounts WHERE game = ? ORDER BY sort_order ASC, id ASC", (game,)
             ).fetchall()
             return [str(r["account_name"]) for r in rows]
 
@@ -548,20 +611,20 @@ class PostgresStore:
         async with self._lock:
             await asyncio.to_thread(self.remove_group_sync, gid)
 
-    async def append_accounts(self, new_accounts: List[str]) -> Tuple[List[str], List[str]]:
+    async def append_accounts(self, new_accounts: List[str], game: str = "8k") -> Tuple[List[str], List[str]]:
         async with self._lock:
-            return await asyncio.to_thread(self.append_accounts_sync, new_accounts)
+            return await asyncio.to_thread(self.append_accounts_sync, new_accounts, game)
 
-    async def remove_account(self, account: str) -> None:
+    async def remove_account(self, account: str, game: str = "8k") -> None:
         async with self._lock:
-            await asyncio.to_thread(self.remove_account_sync, account)
+            await asyncio.to_thread(self.remove_account_sync, account, game)
 
-    async def clear_accounts(self) -> None:
+    async def clear_accounts(self, game: str = "8k") -> None:
         async with self._lock:
-            await asyncio.to_thread(self.clear_accounts_sync)
+            await asyncio.to_thread(self.clear_accounts_sync, game)
 
-    async def load_accounts(self) -> List[str]:
-        return await asyncio.to_thread(self.load_accounts_sync)
+    async def load_accounts(self, game: str = "8k") -> List[str]:
+        return await asyncio.to_thread(self.load_accounts_sync, game)
 
     async def insert_scan_log(self, account: str, code: str, note: str) -> None:
         async with self._lock:
@@ -572,7 +635,7 @@ store = PostgresStore(DATABASE_URL)
 
 
 # ==============================================================================
-# OCR: TÌM CODE CHUẨN 8 KÝ TỰ TRONG ẢNH / KHUNG HÌNH VIDEO
+# OCR (8KBET): TÌM CODE CHUẨN 8 KÝ TỰ TRONG ẢNH / KHUNG HÌNH VIDEO
 # ==============================================================================
 OCR_WORKERS = max(1, int(os.getenv("OCR_WORKERS", "2")))      # ít luồng = đỡ tranh CPU trên máy ít nhân
 DET_SIDE = int(os.getenv("OCR_DET_SIDE", "960"))                # cạnh dài khi dò vị trí dòng chữ (nhỏ hơn = nhanh hơn)
@@ -923,10 +986,58 @@ def grab_new_frames(path: str, state: dict, final: bool = False) -> List[np.ndar
 
 
 # ==============================================================================
-# TRÌNH DUYỆT: MỞ SẴN N TAB RIÊNG BIỆT TỚI TRANG NHẬP CODE
+# TRÌNH DUYỆT: 1 trình duyệt dùng chung, mỗi game có bộ tab riêng tới trang nhập code
 # ==============================================================================
+class BrowserHost:
+    """Giữ 1 trình duyệt Chromium dùng chung cho cả 8KBET và V79 (đỡ tốn RAM)."""
+
+    def __init__(self, headless: bool):
+        self.headless = headless
+        self._playwright = None
+        self._browser: Optional[Browser] = None
+        self._lock = asyncio.Lock()
+
+    async def get(self) -> Browser:
+        async with self._lock:
+            if self._browser and not self._browser.is_connected():
+                self._browser = None
+                if self._playwright:
+                    try:
+                        await self._playwright.stop()
+                    except Exception:
+                        pass
+                    self._playwright = None
+            if not self._browser:
+                self._playwright = await async_playwright().start()
+                self._browser = await self._playwright.chromium.launch(
+                    headless=self.headless,
+                    args=[
+                        "--disable-blink-features=AutomationControlled",
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                    ],
+                )
+            return self._browser
+
+    async def close(self) -> None:
+        async with self._lock:
+            if self._browser:
+                try:
+                    await self._browser.close()
+                except Exception:
+                    pass
+                self._browser = None
+            if self._playwright:
+                try:
+                    await self._playwright.stop()
+                except Exception:
+                    pass
+                self._playwright = None
+
+
 class CodeWebPool:
-    _FAST_JS = """
+    # ---------------- 8KBET: nhập code + tài khoản, bấm "kiểm tra code" ----------------
+    _JS_8K = """
     ([code, account]) => new Promise(resolve => {
       const inputs = [...document.querySelectorAll('input')]
         .filter(i => !i.type || ['text','tel','search'].includes(i.type));
@@ -968,11 +1079,79 @@ class CodeWebPool:
     })
     """
 
-    def __init__(self, url: str, num_tabs: int = 12, headless: bool = False):
+    # ---------------- V79: ô "Mã code" + ô "Nhập tài khoản", nút "KIỂM TRA NGAY" ----------------
+    _JS_V79 = r"""
+    ([code, account]) => new Promise(resolve => {
+      const vis = el => !!(el && (el.offsetParent || el.getClientRects().length));
+      const norm = s => (s || '').normalize('NFC').trim();
+      const inputs = [...document.querySelectorAll('input')]
+        .filter(i => (!i.type || ['text','tel','search'].includes(i.type)) && vis(i));
+      const ph = i => norm(i.placeholder).toLowerCase();
+      const codeEl = inputs.find(i => ph(i).includes('code') || ph(i).includes('mã')) || inputs[0];
+      const accEl  = inputs.find(i => i !== codeEl && (ph(i).includes('tài khoản') || ph(i).includes('account')))
+                  || inputs.find(i => i !== codeEl);
+      const setv = (el, v) => {
+        if (!el) return;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v);
+        el.dispatchEvent(new Event('input', {bubbles: true}));
+        el.dispatchEvent(new Event('change', {bubbles: true}));
+      };
+      const popupSel = '.swal2-popup, [role=dialog], [role=alert], .modal.show, .ant-modal-content, .van-dialog, .toast-body, .Toastify__toast, .toast, .notification';
+      const lastPopup = () => { const els = [...document.querySelectorAll(popupSel)].filter(vis); return els[els.length - 1] || null; };
+      const readPopup = () => {
+        const p = lastPopup();
+        if (!p) return null;
+        const t = p.innerText.split('\n').map(s => s.trim())
+          .filter(s => s && !/^(ok|đóng|close|×|x)$/i.test(s)).join(' | ');
+        return t || null;
+      };
+      const closePopup = () => {
+        const p = lastPopup();
+        const b = document.querySelector('.swal2-confirm') ||
+          (p && [...p.querySelectorAll('button')].find(x => /^(ok|đóng|close|xác nhận)$/i.test(norm(x.innerText))));
+        if (b) b.click();
+      };
+      const before = new Set((document.body.innerText || '').split('\n').map(s => s.trim()).filter(Boolean));
+      const KEY = /thành công|thất bại|không|sai|hết|đã|lỗi|invalid|success|fail|error|expired|chúc mừng|nhận|tài khoản|mã code/i;
+      const readDiff = () => {
+        const l = (document.body.innerText || '').split('\n').map(s => s.trim())
+          .filter(s => s && !before.has(s) && s.length < 300 && KEY.test(s));
+        return l.length ? l.join(' | ') : null;
+      };
+      const go = () => {
+        setv(codeEl, code); setv(accEl, account);
+        const cands = [...document.querySelectorAll('button, input[type=submit], [role=button], a, div, span')]
+          .filter(e => { const t = norm(e.innerText || e.value); return vis(e) && t.length < 30 && /kiểm tra ngay/i.test(t); });
+        const btn = cands.length ? cands[cands.length - 1] : document.querySelector('button[type=submit]');
+        if (!btn) { resolve('Không tìm thấy nút KIỂM TRA NGAY'); return; }
+        btn.click();
+        const t0 = performance.now();
+        const timer = setInterval(() => {
+          let t = readPopup();
+          if (!t && performance.now() - t0 > 1500) t = readDiff();
+          if (t) { clearInterval(timer); closePopup(); resolve(t); }
+          else if (performance.now() - t0 > 10000) { clearInterval(timer); resolve(''); }
+        }, 20);
+      };
+      if (readPopup()) { closePopup(); setTimeout(go, 150); } else go();
+    })
+    """
+
+    _TS_TOKEN_JS = """
+    () => {
+      const has = !!document.querySelector('.cf-turnstile, [name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"]');
+      const e = document.querySelector('[name="cf-turnstile-response"]');
+      return {has, token: e ? (e.value || '') : ''};
+    }
+    """
+
+    def __init__(self, url: str, kind: str, num_tabs: int, host: BrowserHost):
         self.url = url
+        self.kind = kind
         self.num_tabs = max(1, num_tabs)
-        self.headless = headless
-        self._playwright = None
+        self.host = host
+        self._js = self._JS_V79 if kind == "v79" else self._JS_8K
+        self._host_name = (urlparse(url).hostname or "").removeprefix("www.")
         self._browser: Optional[Browser] = None
         self._context: Optional[BrowserContext] = None
         self._pages: List[Page] = []
@@ -982,7 +1161,10 @@ class CodeWebPool:
         return len([p for p in self._pages if not p.is_closed()])
 
     def _on_site(self, page: Page) -> bool:
-        return page.url.startswith(self.url.rstrip("/"))
+        try:
+            return (urlparse(page.url).hostname or "").removeprefix("www.") == self._host_name
+        except Exception:
+            return False
 
     async def _goto_site(self, page: Page) -> None:
         try:
@@ -995,38 +1177,17 @@ class CodeWebPool:
     async def start(self) -> None:
         """Mở trình duyệt (nếu chưa có) và đảm bảo đủ N tab đang đứng sẵn ở trang nhập code."""
         async with self._lock:
-            if self._browser and not self._browser.is_connected():
-                self._browser = None
-                self._context = None
-                self._pages = []
-                if self._playwright:
-                    try:
-                        await self._playwright.stop()
-                    except Exception:
-                        pass
-                    self._playwright = None
-
-            if not self._browser:
-                self._playwright = await async_playwright().start()
-                self._browser = await self._playwright.chromium.launch(
-                    headless=self.headless,
-                    args=[
-                        "--disable-blink-features=AutomationControlled",
-                        "--no-sandbox",
-                        "--disable-dev-shm-usage",
-                    ],
-                )
-                self._context = await self._browser.new_context(
-                    viewport={"width": 1280, "height": 900}
-                )
+            browser = await self.host.get()
+            if self._context is None or self._browser is not browser:
+                self._browser = browser
+                self._context = await browser.new_context(viewport={"width": 1280, "height": 900}, locale="vi-VN")
                 self._pages = []
 
-            assert self._context is not None
             self._pages = [p for p in self._pages if not p.is_closed()]
             while len(self._pages) < self.num_tabs:
                 self._pages.append(await self._context.new_page())
             await asyncio.gather(*[self._goto_site(p) for p in self._pages])
-            logger.info("Đã mở sẵn %d tab tới %s", len(self._pages), self.url)
+            logger.info("[%s] Đã mở sẵn %d tab tới %s", self.kind, len(self._pages), self.url)
 
     async def get_ready_pages(self) -> List[Page]:
         # Trình duyệt đang chạy thì dùng luôn các tab hiện có (tab lạc trang sẽ tự về trang nhập code khi nhập),
@@ -1038,6 +1199,36 @@ class CodeWebPool:
         await self.start()
         return [p for p in self._pages if not p.is_closed()]
 
+    # ---- Cloudflare Turnstile ("Đang xác minh...") của trang V79 ----
+    async def _wait_turnstile(self, page: Page, timeout: float = 20.0) -> bool:
+        """Chờ Cloudflare xác minh xong (có token). Tab được mở sẵn nên thường đã xong từ trước."""
+        deadline = time.monotonic() + timeout
+        last_click = 0.0
+        while time.monotonic() < deadline:
+            try:
+                st = await page.evaluate(self._TS_TOKEN_JS)
+            except Exception:
+                return False
+            if not st.get("has") or st.get("token"):
+                return True
+            now = time.monotonic()
+            if now - last_click > 3.0:  # nếu Cloudflare đòi bấm ô tick thì thử bấm (không được thì thôi)
+                last_click = now
+                try:
+                    fl = page.frame_locator('iframe[src*="challenges.cloudflare.com"]')
+                    await fl.locator("input[type=checkbox], label, body").first.click(timeout=700)
+                except Exception:
+                    pass
+            await asyncio.sleep(0.15)
+        return False
+
+    async def _reset_turnstile(self, page: Page) -> None:
+        """Token Turnstile chỉ dùng được 1 lần: làm mới để tab tự xác minh lại cho lần nhập sau."""
+        try:
+            await page.evaluate("() => { try { if (window.turnstile) window.turnstile.reset(); } catch (e) {} }")
+        except Exception:
+            pass
+
     async def submit_fast(self, page: Page, code: str, account: str) -> Tuple[str, str]:
         """Trả về (trạng_thái, nội_dung_thông_báo). Trạng thái: success | fail | bad_account | error."""
         try:
@@ -1045,42 +1236,51 @@ class CodeWebPool:
                 return "error", "Tab đã bị đóng."
             if not self._on_site(page):
                 await page.goto(self.url, wait_until="domcontentloaded", timeout=30000)
-            note = await page.evaluate(self._FAST_JS, [code, account])
+            verified = True
+            if self.kind == "v79":
+                verified = await self._wait_turnstile(page)
+            note = await page.evaluate(self._js, [code, account])
+            if self.kind == "v79":
+                await self._reset_turnstile(page)
             if not note:
-                return "error", "Không bắt được thông báo (hết thời gian chờ)."
+                extra = "" if verified else " (Cloudflare chưa xác minh xong)"
+                return "error", "Không bắt được thông báo (hết thời gian chờ)." + extra
             return classify_result(note), note
         except Exception as exc:
             return "error", f"Lỗi thao tác trình duyệt: {exc}"
 
     async def close(self) -> None:
         async with self._lock:
-            if self._browser:
+            if self._context:
                 try:
-                    await self._browser.close()
+                    await self._context.close()
                 except Exception:
                     pass
-                self._browser = None
-            if self._playwright:
-                try:
-                    await self._playwright.stop()
-                except Exception:
-                    pass
-                self._playwright = None
+            self._context = None
+            self._browser = None
             self._pages = []
 
 
 # ==============================================================================
-# ĐIỀU PHỐI: USERBOT TELETHON + NHẬP CODE SONG SONG THEO TAB
+# ĐIỀU PHỐI. Mỗi game có 1 đối tượng riêng (hàng đợi code, TK, tab riêng):
+#   - đối tượng "8k" là đối tượng chính: giữ userbot Telethon, quét ảnh/video, và chuyển tin V79 sang đối tượng "v79".
 # ==============================================================================
 class AutomationCoordinator:
-    def __init__(self, bot_app: Application):
+    def __init__(self, bot_app: Application, game: str = "8k", host: Optional[BrowserHost] = None):
         self.bot_app = bot_app
-        self.web_pool = CodeWebPool(TARGET_URL, num_tabs=NUM_TABS, headless=HEADLESS_BROWSER)
+        self.game = game
+        self.tag = f"[{GAMES[game]}] "
+        self.host = host or BrowserHost(HEADLESS_BROWSER)
+        url = V79_URL if game == "v79" else TARGET_URL
+        tabs = NUM_TABS_V79 if game == "v79" else NUM_TABS
+        self.web_pool = CodeWebPool(url, game, tabs, self.host)
+        self.lanes: Dict[str, "AutomationCoordinator"] = {game: self}
         self.tele_client: Optional[TelegramClient] = None
         self.login_state: Dict[str, object] = {}
         self.code_q: asyncio.Queue = asyncio.Queue()
         self.queued_codes: Set[str] = set()
         self.session_running = False
+        self.session_bad: Set[str] = set()                 # TK bị web báo lỗi trong đợt này (bỏ qua để khỏi lặp vô hạn)
         self.active_scans = 0
         self.fresh_pending = 0
         self.acc_total = 0                                 # số TK đang chờ nhập code (cache, làm mới mỗi lần quét)
@@ -1088,6 +1288,7 @@ class AutomationCoordinator:
         self.used_codes: Set[str] = set()
         self.listening = False
         self.group_entities: Dict[int, object] = {}       # peer_id -> entity của các nhóm đang theo dõi
+        self.group_titles: Dict[int, str] = {}            # peer_id -> tên nhóm (để nhận ra nhóm V79)
         self.seen_msg_ids: Set[Tuple[int, int]] = set()   # (chat_id, msg_id) đã xử lý
         self._poll_task: Optional[asyncio.Task] = None
         self._bg_tasks: Set[asyncio.Task] = set()
@@ -1103,15 +1304,17 @@ class AutomationCoordinator:
         except Exception as exc:
             logger.error("Không gửi được tin nhắn về admin: %s", exc)
 
+    async def notify(self, text: str) -> None:
+        """Gửi admin, có gắn nhãn game ([8KBET] / [V79])."""
+        await self.notify_admin(self.tag + text)
+
     async def warm_up_tabs(self) -> None:
         try:
             await self.web_pool.start()
-            await self.notify_admin(
-                f"🌐 Đã mở sẵn {self.web_pool.ready_count()} tab riêng biệt tới {TARGET_URL}"
-            )
+            await self.notify(f"🌐 Đã mở sẵn {self.web_pool.ready_count()} tab riêng biệt tới {self.web_pool.url}")
         except Exception as exc:
             logger.exception("Không mở được trình duyệt")
-            await self.notify_admin(
+            await self.notify(
                 f"❌ Không mở được trình duyệt/tab: {exc}\n"
                 "Nếu chạy trên server không có màn hình, hãy đặt HEADLESS_BROWSER=true "
                 "và cài trình duyệt: playwright install chromium"
@@ -1197,10 +1400,12 @@ class AutomationCoordinator:
         groups = await store.list_groups()
         if not groups:
             self.group_entities = {}
+            self.group_titles = {}
             self.listening = False
             return False, "Chưa có nhóm theo dõi nào. Bấm «👥 Nhóm theo dõi» để thêm."
 
         entities: Dict[int, object] = {}
+        titles: Dict[int, str] = {}
         lines: List[str] = []
         for _gid, link in groups:
             try:
@@ -1209,10 +1414,13 @@ class AutomationCoordinator:
                 logger.exception("Không tìm thấy nhóm %s", link)
                 lines.append(f"❌ {link}: {exc}")
                 continue
-            entities[utils.get_peer_id(ent)] = ent
+            pid = utils.get_peer_id(ent)
+            entities[pid] = ent
+            titles[pid] = str(getattr(ent, "title", "") or "")
             lines.append(f"✅ {getattr(ent, 'title', None) or link}")
 
         self.group_entities = entities
+        self.group_titles = titles
         if not entities:
             self.listening = False
             return False, "Không gắn được nhóm nào:\n" + "\n".join(lines)
@@ -1292,6 +1500,15 @@ class AutomationCoordinator:
         start_ts = time.monotonic()
         kind = self._detect_media_kind(msg)
         text = (getattr(msg, "raw_text", "") or "").strip()
+
+        # Tin có chữ "V79" (trong nội dung hoặc tên nhóm) -> game V79: code 6 ký tự nằm trong chữ ẩn
+        title = self.group_titles.get(getattr(msg, "chat_id", None), "") or str(
+            getattr(getattr(msg, "chat", None), "title", "") or ""
+        )
+        if is_v79_text(text, title):
+            await self.handle_v79(msg, text, start_ts)
+            return
+
         text_codes = parse_text_codes(text.splitlines()) if text else []
         logger.info("Tin mới trong nhóm: id=%s media=%s code_trong_chu=%d", msg.id, kind, len(text_codes))
 
@@ -1309,24 +1526,48 @@ class AutomationCoordinator:
             data = await msg.download_media(file=bytes)  # tải thẳng vào RAM, ảnh nhỏ nên không đáng kể
             logger.info("Tải ảnh xong sau %.2fs", time.monotonic() - start_ts)
             if not data:
-                self.spawn(self.notify_admin("⚠️ Không tải được hình ảnh từ nhóm Telegram."))
+                self.spawn(self.notify("⚠️ Không tải được hình ảnh từ nhóm Telegram."))
                 return
             await self.scan_image_bytes(data, start_ts)
         else:
             await self.scan_video_stream(msg, start_ts)
 
-    # ------------------------------ Quét ảnh / video ------------------------------
+    # ------------------------------ V79 ------------------------------
+    async def handle_v79(self, msg, text: str, start_ts: float) -> None:
+        lane = self.lanes.get("v79")
+        if lane is None:
+            return
+        codes = parse_v79_codes(v79_spoiler_parts(msg), text)
+        logger.info("Tin V79: id=%s, %d code", msg.id, len(codes))
+        if not codes:
+            if self._detect_media_kind(msg) is None:
+                lane.spawn(lane.notify("⚠️ Tin có chữ V79 nhưng không thấy code 6 ký tự nào."))
+            return
+        await lane.feed_text_codes(codes, start_ts)
+
+    async def feed_text_codes(self, codes: List[str], start_ts: float) -> None:
+        """Nhận code đã đọc sẵn từ chữ (V79): đẩy thẳng vào hàng đợi nhập."""
+        await self.refresh_need()
+        elapsed = time.monotonic() - start_ts
+        if self.acc_total <= 0:
+            self.spawn(self.notify("⚠️ Thấy code nhưng chưa có TK nào chờ nhập: " + ", ".join(codes)))
+            return
+        fresh = [c for c in codes if c not in self.used_codes and c not in self.queued_codes]
+        if not fresh:
+            return
+        self.spawn(self.notify(f"🔍 Thấy {len(fresh)} code ({elapsed:.1f}s): " + ", ".join(fresh)))
+        await self.add_codes(fresh)
+
+    # ------------------------------ Quét ảnh / video (8KBET) ------------------------------
     async def refresh_need(self) -> int:
         """Đọc số TK đang chờ. Có bao nhiêu TK thì chỉ cần quét bấy nhiêu code."""
         try:
-            self.acc_total = len(await store.load_accounts())
+            self.acc_total = len(await store.load_accounts(self.game))
         except Exception:
             logger.exception("Không đọc được số TK chờ")
         return self.codes_needed()
 
-    def cancel_pending(self) -> int:
-        """Hủy đợt hiện tại: dừng quét, bỏ hết code đang chờ nhập. Trả về số code đã bỏ. TK giữ nguyên."""
-        self.cancel_epoch += 1
+    def _drop_queue(self) -> int:
         while True:
             try:
                 self.code_q.get_nowait()
@@ -1336,6 +1577,11 @@ class AutomationCoordinator:
         self.queued_codes.clear()
         self.fresh_pending = 0
         return n
+
+    def cancel_pending(self) -> int:
+        """Hủy đợt hiện tại: dừng quét, bỏ hết code đang chờ nhập. Trả về số code đã bỏ. TK giữ nguyên."""
+        self.cancel_epoch += 1
+        return self._drop_queue()
 
     def codes_needed(self) -> int:
         """Số code còn cần = số TK chờ - số code đã nằm trong hàng đợi/đang nhập."""
@@ -1424,11 +1670,11 @@ class AutomationCoordinator:
             return  # đã bị /huy, không báo nữa
         elapsed = time.monotonic() - start_ts
         if known:
-            self.spawn(self.notify_admin(f"🔍 Quét được {len(known)} code ({elapsed:.1f}s): " + ", ".join(sorted(known))))
+            self.spawn(self.notify(f"🔍 Quét được {len(known)} code ({elapsed:.1f}s): " + ", ".join(sorted(known))))
         elif self.acc_total <= 0:
-            self.spawn(self.notify_admin("⚠️ Chưa có TK nào chờ nhập code nên bot không quét."))
+            self.spawn(self.notify("⚠️ Chưa có TK nào chờ nhập code nên bot không quét."))
         else:
-            self.spawn(self.notify_admin(f"❌ Không thấy code hợp lệ ({elapsed:.1f}s)"))
+            self.spawn(self.notify(f"❌ Không thấy code hợp lệ ({elapsed:.1f}s)"))
 
     async def scan_image_bytes(self, data: bytes, start_ts: float) -> None:
         self.active_scans += 1
@@ -1438,7 +1684,7 @@ class AutomationCoordinator:
             self._ensure_session()
             img = await asyncio.to_thread(decode_image, data)
             if img is None:
-                self.spawn(self.notify_admin("⚠️ Không đọc được file ảnh."))
+                self.spawn(self.notify("⚠️ Không đọc được file ảnh."))
                 return
             known: Set[str] = set()
             await self.scan_image_array(img, start_ts, known, ep=ep)
@@ -1519,7 +1765,7 @@ class AutomationCoordinator:
             await self._report_scan("video", known, start_ts, ep)
         except Exception:
             logger.exception("Lỗi quét video")
-            self.spawn(self.notify_admin("⚠️ Lỗi khi quét video."))
+            self.spawn(self.notify("⚠️ Lỗi khi quét video."))
         finally:
             self.active_scans -= 1
 
@@ -1556,7 +1802,7 @@ class AutomationCoordinator:
         self, codes: List[str], label_vi: str, start_ts: float, extra: bool = False
     ) -> None:
         elapsed = time.monotonic() - start_ts
-        self.spawn(self.notify_admin(f"🔍 Quét được {len(codes)} code ({elapsed:.1f}s): " + ", ".join(codes)))
+        self.spawn(self.notify(f"🔍 Quét được {len(codes)} code ({elapsed:.1f}s): " + ", ".join(codes)))
         await self.add_codes(codes)
 
     # ------------------------------ Nhập code -------------------------------
@@ -1579,6 +1825,7 @@ class AutomationCoordinator:
             self.spawn(self._run_session())
 
     async def _run_session(self) -> None:
+        self.session_bad.clear()
         try:
             while True:
                 ran = await self._redeem_round()
@@ -1588,24 +1835,26 @@ class AutomationCoordinator:
                     break
         except Exception as exc:
             logger.exception("Lỗi đợt nhập code")
-            self.spawn(self.notify_admin(f"❌ Lỗi khi nhập code: {exc}"))
+            self.spawn(self.notify(f"❌ Lỗi khi nhập code: {exc}"))
         finally:
             self.session_running = False
 
     async def _redeem_round(self) -> bool:
-        accounts = await store.load_accounts()
+        accounts = [a for a in await store.load_accounts(self.game) if a not in self.session_bad]
         if not accounts:
             if self.queued_codes:
-                self.spawn(self.notify_admin("⚠️ Hết TK chờ nhập code. Code đang giữ: " + ", ".join(sorted(self.queued_codes))))
+                self.spawn(self.notify("⚠️ Hết TK chờ nhập code. Code đang giữ: " + ", ".join(sorted(self.queued_codes))))
+                if self.game == "v79":  # V79 có thừa code là bình thường, bỏ đi cho sạch hàng đợi
+                    self._drop_queue()
             return False
 
         try:
             pages = await self.web_pool.get_ready_pages()
         except Exception as exc:
-            self.spawn(self.notify_admin(f"❌ Không dùng được trình duyệt/tab: {exc}"))
+            self.spawn(self.notify(f"❌ Không dùng được trình duyệt/tab: {exc}"))
             return False
         if not pages:
-            self.spawn(self.notify_admin("❌ Không có tab nào sẵn sàng."))
+            self.spawn(self.notify("❌ Không có tab nào sẵn sàng."))
             return False
 
         acc_q: asyncio.Queue = asyncio.Queue()
@@ -1652,8 +1901,9 @@ class AutomationCoordinator:
 
             status, note = await self.web_pool.submit_fast(page, code, account)
 
-            # Web báo "Mã CODE sai" -> nhiều khả năng OCR nhầm ký tự giống nhau, thử các cách sửa
-            if status == "fail" and VARIANT_TRIES > 0 and is_wrong_code(note):
+            # 8KBET: web báo "Mã CODE sai" -> nhiều khả năng OCR nhầm ký tự giống nhau, thử các cách sửa
+            # (V79 đọc thẳng từ chữ nên không cần)
+            if self.game == "8k" and status == "fail" and VARIANT_TRIES > 0 and is_wrong_code(note):
                 for v in code_variants(orig, VARIANT_TRIES):
                     if self.cancel_epoch != ep:
                         break
@@ -1662,18 +1912,18 @@ class AutomationCoordinator:
                         status, note, code = s2, n2, v
                         break
 
-            self.spawn(store.insert_scan_log(account, code, f"[{status}] {note}"))
+            self.spawn(store.insert_scan_log(account, code, f"[{self.game}][{status}] {note}"))
 
             icon = {"success": "✅", "fail": "❌", "bad_account": "🚫"}.get(status, "⚠️")
             fix = f"\n↪ OCR đọc {orig}, đã tự sửa ký tự nhầm" if code != orig else ""
-            self.spawn(self.notify_admin(f"{icon} {account} ← {code}\n{note}{fix}"))
+            self.spawn(self.notify(f"{icon} {account} ← {code}\n{note}{fix}"))
 
             if status == "success":
                 self.used_codes.update((orig, code))
                 self.queued_codes.discard(orig)
                 self.acc_total = max(0, self.acc_total - 1)
                 stats["success"].append((account, code))
-                self.spawn(store.remove_account(account))
+                self.spawn(store.remove_account(account, self.game))
 
             elif status == "fail":
                 self.used_codes.update((orig, code))
@@ -1681,6 +1931,7 @@ class AutomationCoordinator:
                 stats["fail"].append((account, code, note))
 
             elif status == "bad_account":
+                self.session_bad.add(account)  # TK này lỗi: bỏ qua trong đợt này, khỏi lặp vô hạn
                 if orig in self.queued_codes:  # chưa bị /huy thì chuyển code cho TK khác, TK giữ lại
                     self.code_q.put_nowait((orig, attempt))
                 stats["bad_account"].append(account)
@@ -1706,14 +1957,21 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton("🔐 Đăng ký / Đổi API & Nick Tele", callback_data="setup_tele"),
-                InlineKeyboardButton("➕ Đăng ký thêm TK nhập code", callback_data="reg_accounts"),
+            ],
+            [
+                InlineKeyboardButton("➕ Thêm TK 8KBET", callback_data="reg_accounts:8k"),
+                InlineKeyboardButton("➕ Thêm TK V79", callback_data="reg_accounts:v79"),
+            ],
+            [
+                InlineKeyboardButton("📋 DS TK 8KBET", callback_data="list_accounts:8k"),
+                InlineKeyboardButton("📋 DS TK V79", callback_data="list_accounts:v79"),
+            ],
+            [
+                InlineKeyboardButton("🗑️ Xóa TK 8KBET", callback_data="clear_accounts:8k"),
+                InlineKeyboardButton("🗑️ Xóa TK V79", callback_data="clear_accounts:v79"),
             ],
             [
                 InlineKeyboardButton("👥 Nhóm theo dõi", callback_data="groups_menu"),
-            ],
-            [
-                InlineKeyboardButton("📋 Xem danh sách TK", callback_data="list_accounts"),
-                InlineKeyboardButton("🗑️ Xóa toàn bộ TK", callback_data="clear_accounts"),
             ],
             [
                 InlineKeyboardButton("📊 Trạng thái", callback_data="status"),
@@ -1749,23 +2007,29 @@ def is_admin(update: Update) -> bool:
     return bool(user and user.id == ADMIN_ID)
 
 
+def _game_from(data: str) -> str:
+    g = data.split(":", 1)[1] if ":" in data else "8k"
+    return g if g in GAMES else "8k"
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update):
         return
     coord: AutomationCoordinator = context.bot_data["coord"]
     ok, status_msg = await coord.start_userbot_if_ready()
-    accs = await store.load_accounts()
     groups = await store.list_groups()
     db_mode = "PostgreSQL" if store.use_pg else "SQLite Fallback"
+    game_lines = []
+    for g, lane in coord.lanes.items():
+        n = len(await store.load_accounts(g))
+        game_lines.append(f"• {GAMES[g]}: {n} TK chờ | tab {lane.web_pool.ready_count()}/{lane.web_pool.num_tabs} | {lane.web_pool.url}")
     text = (
-        "🤖 BOT QUÉT VIDEO & HÌNH ẢNH TỰ ĐỘNG\n"
+        "🤖 BOT QUÉT CODE TỰ ĐỘNG (8KBET + V79)\n"
         f"• Lưu trữ dữ liệu: {db_mode}\n"
         f"• Số nhóm theo dõi: {len(groups)}\n"
-        f"• Trang nhập code: {TARGET_URL}\n"
-        f"• Tab đã mở sẵn: {coord.web_pool.ready_count()}/{NUM_TABS}\n"
         f"• Trạng thái Tele: {status_msg} ({'OK' if ok else 'Chưa xong'})\n"
-        f"• Số TK chờ nhập code: {len(accs)}\n\n"
-        "Chọn chức năng bên dưới:"
+        + "\n".join(game_lines)
+        + "\n\nChọn chức năng bên dưới:"
     )
     await update.message.reply_text(text, reply_markup=main_menu_keyboard())
 
@@ -1803,28 +2067,32 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 "Bước 1/3: Nhập api_id của nick Telegram (chỉ gồm chữ số, lấy tại my.telegram.org):"
             )
 
-        elif data == "reg_accounts":
+        elif data.startswith("reg_accounts"):
+            game = _game_from(data)
             coord.login_state["step"] = "wait_accounts"
-            existing_count = len(await store.load_accounts())
+            coord.login_state["game"] = game
+            existing_count = len(await store.load_accounts(game))
             await query.message.reply_text(
-                f"Hiện đang có {existing_count} tài khoản chờ nhập code.\n"
+                f"[{GAMES[game]}] Hiện đang có {existing_count} tài khoản chờ nhập code.\n"
                 "Gửi thêm danh sách tài khoản mới để nối tiếp vào danh sách "
                 "(mỗi dòng 1 tài khoản, không làm mất các TK đang chờ):"
             )
 
-        elif data == "list_accounts":
-            accs = await store.load_accounts()
+        elif data.startswith("list_accounts"):
+            game = _game_from(data)
+            accs = await store.load_accounts(game)
             if not accs:
-                await query.message.reply_text("Chưa có tài khoản nào đang chờ nhập code.")
+                await query.message.reply_text(f"[{GAMES[game]}] Chưa có tài khoản nào đang chờ nhập code.")
             else:
                 body = "\n".join(f"{i + 1}. {a}" for i, a in enumerate(accs))
-                await query.message.reply_text(f"📋 Danh sách TK chờ nhập code ({len(accs)}):\n{body}")
+                await query.message.reply_text(f"📋 [{GAMES[game]}] TK chờ nhập code ({len(accs)}):\n{body}")
 
-        elif data == "clear_accounts":
-            await store.clear_accounts()
-            coord.acc_total = 0
+        elif data.startswith("clear_accounts"):
+            game = _game_from(data)
+            await store.clear_accounts(game)
+            coord.lanes[game].acc_total = 0
             await query.message.reply_text(
-                "🗑️ Đã xóa toàn bộ danh sách tài khoản chờ nhập code.",
+                f"🗑️ Đã xóa toàn bộ TK chờ nhập code của {GAMES[game]}.",
                 reply_markup=main_menu_keyboard(),
             )
 
@@ -1832,8 +2100,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await query.message.reply_text(await build_status_text(coord))
 
         elif data == "cancel_job":
-            n = coord.cancel_pending()
-            await query.message.reply_text(f"🛑 Đã hủy đợt hiện tại: dừng quét, bỏ {n} code đang chờ. TK vẫn giữ nguyên.")
+            n = sum(lane.cancel_pending() for lane in coord.lanes.values())
+            await query.message.reply_text(f"🛑 Đã hủy đợt hiện tại (cả 8KBET & V79): dừng quét, bỏ {n} code đang chờ. TK vẫn giữ nguyên.")
 
         elif data == "back_menu":
             await query.message.reply_text("Chọn chức năng bên dưới:", reply_markup=main_menu_keyboard())
@@ -1914,12 +2182,17 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if step == "wait_accounts":
+        game = str(coord.login_state.get("game", "8k"))
+        if game not in GAMES:
+            game = "8k"
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        added, all_accs = await store.append_accounts(lines)
+        added, all_accs = await store.append_accounts(lines, game)
         coord.login_state.pop("step", None)
+        coord.login_state.pop("game", None)
+        coord.lanes[game].acc_total = len(all_accs)
         added_str = "\n".join(f"• {x}" for x in added) if added else "(Không có TK mới — tất cả đã tồn tại)"
         await update.message.reply_text(
-            f"✅ Đã thêm {len(added)} tài khoản mới (tổng đang chờ: {len(all_accs)} TK):\n{added_str}",
+            f"✅ [{GAMES[game]}] Đã thêm {len(added)} tài khoản mới (tổng đang chờ: {len(all_accs)} TK):\n{added_str}",
             reply_markup=main_menu_keyboard(),
         )
         return
@@ -2014,16 +2287,17 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 HELP_TEXT = (
-    "📖 LỆNH ADMIN\n"
+    "📖 LỆNH ADMIN (game: 8k hoặc v79, bỏ trống = 8k)\n"
     "/menu – mở menu nút bấm\n"
     "/status – trạng thái bot\n"
-    "/list – danh sách TK đang chờ nhập code\n"
-    "/add tk1 tk2 … – thêm TK (cách nhau bằng dấu cách hoặc xuống dòng)\n"
-    "/huy – HỦY ĐỢT đang chạy: dừng quét, bỏ code đang chờ (TK giữ nguyên)\n"
-    "/huy tk1 tk2 – hủy TK khỏi danh sách chờ\n"
-    "/huy all – hủy toàn bộ TK\n"
-    "/xoa tk1 – như /huy tk1\n"
-    "/clear – xóa toàn bộ TK\n"
+    "/list [8k|v79] – danh sách TK đang chờ (bỏ trống = cả 2 game)\n"
+    "/add [v79] tk1 tk2 … – thêm TK (cách nhau bằng dấu cách hoặc xuống dòng)\n"
+    "/huy – HỦY ĐỢT đang chạy ở cả 2 game: dừng quét, bỏ code đang chờ (TK giữ nguyên)\n"
+    "/huy v79 – chỉ hủy đợt của V79\n"
+    "/huy [v79] tk1 tk2 – hủy TK khỏi danh sách chờ\n"
+    "/huy [v79] all – hủy toàn bộ TK của game đó\n"
+    "/xoa – như /huy\n"
+    "/clear [8k|v79] – xóa toàn bộ TK (bỏ trống = cả 2 game)\n"
     "/codes – code đang chờ nhập\n"
     "/logs [n] – n lần nhập gần nhất (mặc định 10)\n"
     "/groups – nhóm đang theo dõi\n"
@@ -2031,7 +2305,9 @@ HELP_TEXT = (
     "/delgroup số – xóa nhóm theo số thứ tự trong /groups\n"
     "/tabs – mở lại các tab trình duyệt\n"
     "/resetcode – cho phép nhập lại các code đã dùng\n"
-    "/thoat – thoát thao tác đang nhập dở (đăng ký API, thêm nhóm…)"
+    "/thoat – thoát thao tác đang nhập dở (đăng ký API, thêm nhóm…)\n\n"
+    "Tin nhóm có chữ V79 → bot tự đọc code 6 ký tự trong chữ ẩn và nhập lên v79code.com.\n"
+    "Tin còn lại → quét code 8K như cũ."
 )
 
 
@@ -2054,18 +2330,30 @@ def _split_items(text: str) -> List[str]:
     return [x for x in re.split(r"[\s,;]+", text) if x]
 
 
+def _split_game(text: str) -> Tuple[Optional[str], str]:
+    """Tách chữ 8k/v79 ở đầu lệnh (nếu có). Trả về (game hoặc None, phần còn lại)."""
+    parts = (text or "").split(None, 1)
+    if parts and parts[0].lower() in GAMES:
+        return parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
+    return None, (text or "").strip()
+
+
 async def build_status_text(coord: AutomationCoordinator) -> str:
-    accs = await store.load_accounts()
     groups = await store.list_groups()
-    return (
-        "📊 TRẠNG THÁI\n"
-        f"• Lưu trữ: {'PostgreSQL' if store.use_pg else 'SQLite'}\n"
-        f"• Nick Tele: {'đang theo dõi ' + str(len(coord.group_entities)) + '/' + str(len(groups)) + ' nhóm' if coord.listening else 'chưa chạy'}\n"
-        f"• Tab: {coord.web_pool.ready_count()}/{NUM_TABS}\n"
-        f"• TK chờ nhập code: {len(accs)}\n"
-        f"• Code đang chờ nhập: {len(coord.queued_codes)}\n"
-        f"• Đang quét: {coord.active_scans} | Đang nhập: {'có' if coord.session_running else 'không'}"
-    )
+    lines = [
+        "📊 TRẠNG THÁI",
+        f"• Lưu trữ: {'PostgreSQL' if store.use_pg else 'SQLite'}",
+        f"• Nick Tele: {'đang theo dõi ' + str(len(coord.group_entities)) + '/' + str(len(groups)) + ' nhóm' if coord.listening else 'chưa chạy'}",
+    ]
+    for g, lane in coord.lanes.items():
+        accs = await store.load_accounts(g)
+        lines.append(
+            f"— {GAMES[g]} —\n"
+            f"  Tab: {lane.web_pool.ready_count()}/{lane.web_pool.num_tabs} | TK chờ: {len(accs)} | "
+            f"Code chờ: {len(lane.queued_codes)}\n"
+            f"  Đang quét: {lane.active_scans} | Đang nhập: {'có' if lane.session_running else 'không'}"
+        )
+    return "\n".join(lines)
 
 
 @admin_only
@@ -2085,83 +2373,99 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 @admin_only
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    accs = await store.load_accounts()
-    if not accs:
-        await update.message.reply_text("Chưa có tài khoản nào đang chờ nhập code.")
-        return
-    body = "\n".join(f"{i + 1}. {a}" for i, a in enumerate(accs))
-    await update.message.reply_text(f"📋 TK chờ nhập code ({len(accs)}):\n{body}")
+    game, _ = _split_game(_args_text(update))
+    games = [game] if game else list(GAMES)
+    parts: List[str] = []
+    for g in games:
+        accs = await store.load_accounts(g)
+        if not accs:
+            parts.append(f"[{GAMES[g]}] Chưa có TK nào đang chờ nhập code.")
+        else:
+            body = "\n".join(f"{i + 1}. {a}" for i, a in enumerate(accs))
+            parts.append(f"📋 [{GAMES[g]}] TK chờ nhập code ({len(accs)}):\n{body}")
+    await update.message.reply_text("\n\n".join(parts))
 
 
 @admin_only
 async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    items = _split_items(_args_text(update))
+    game, rest = _split_game(_args_text(update))
+    game = game or "8k"
+    items = _split_items(rest)
     if not items:
-        await update.message.reply_text("Dùng: /add tk1 tk2 tk3  (hoặc mỗi TK 1 dòng)")
+        await update.message.reply_text("Dùng: /add tk1 tk2 tk3 (8KBET) hoặc /add v79 tk1 tk2 (V79)")
         return
-    added, all_accs = await store.append_accounts(items)
-    context.bot_data["coord"].acc_total = len(all_accs)
+    added, all_accs = await store.append_accounts(items, game)
+    context.bot_data["coord"].lanes[game].acc_total = len(all_accs)
     added_str = ", ".join(added) if added else "(không có TK mới – đã tồn tại hết)"
-    await update.message.reply_text(f"✅ Thêm {len(added)} TK: {added_str}\nTổng đang chờ: {len(all_accs)}")
+    await update.message.reply_text(f"✅ [{GAMES[game]}] Thêm {len(added)} TK: {added_str}\nTổng đang chờ: {len(all_accs)}")
 
 
 @admin_only
 async def cmd_huy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/huy = hủy đợt đang chạy · /huy tk… = hủy TK khỏi danh sách chờ · /huy all = hủy hết TK."""
+    """/huy = hủy đợt đang chạy · /huy [v79] tk… = hủy TK khỏi danh sách chờ · /huy [v79] all = hủy hết TK."""
     coord: AutomationCoordinator = context.bot_data["coord"]
-    arg = _args_text(update)
+    game, rest = _split_game(_args_text(update))
 
-    if not arg:
-        n = coord.cancel_pending()
-        left = len(await store.load_accounts())
+    if not rest:
+        games = [game] if game else list(GAMES)
+        n = sum(coord.lanes[g].cancel_pending() for g in games)
+        left = ", ".join(f"{GAMES[g]}: {len(await store.load_accounts(g))}" for g in games)
         await update.message.reply_text(
-            f"🛑 Đã hủy đợt hiện tại: dừng quét, bỏ {n} code đang chờ nhập.\nTK vẫn giữ nguyên ({left} TK)."
+            f"🛑 Đã hủy đợt hiện tại: dừng quét, bỏ {n} code đang chờ nhập.\nTK vẫn giữ nguyên ({left})."
         )
         return
 
-    if arg.lower() in ("all", "tatca", "tất cả"):
-        coord.cancel_pending()
-        await store.clear_accounts()
-        coord.acc_total = 0
-        await update.message.reply_text("🛑 Đã hủy đợt hiện tại và xóa toàn bộ TK chờ nhập code.")
+    g = game or "8k"
+    lane = coord.lanes[g]
+    if rest.lower() in ("all", "tatca", "tất cả"):
+        lane.cancel_pending()
+        await store.clear_accounts(g)
+        lane.acc_total = 0
+        await update.message.reply_text(f"🛑 Đã hủy đợt hiện tại và xóa toàn bộ TK chờ nhập code của {GAMES[g]}.")
         return
 
-    existing = {a.casefold(): a for a in await store.load_accounts()}
+    existing = {a.casefold(): a for a in await store.load_accounts(g)}
     removed: List[str] = []
     missing: List[str] = []
-    for name in _split_items(arg):
+    for name in _split_items(rest):
         real = existing.pop(name.casefold(), None)
         if real:
-            await store.remove_account(real)
+            await store.remove_account(real, g)
             removed.append(real)
         else:
             missing.append(name)
-    coord.acc_total = max(0, coord.acc_total - len(removed))
+    lane.acc_total = max(0, lane.acc_total - len(removed))
     lines = []
     if removed:
-        lines.append("🗑️ Đã hủy TK: " + ", ".join(removed))
+        lines.append(f"🗑️ [{GAMES[g]}] Đã hủy TK: " + ", ".join(removed))
     if missing:
         lines.append("⚠️ Không có trong danh sách chờ: " + ", ".join(missing))
-    lines.append(f"Còn {len(existing)} TK chờ nhập code.")
+    lines.append(f"Còn {len(existing)} TK chờ nhập code ({GAMES[g]}).")
     await update.message.reply_text("\n".join(lines))
 
 
 @admin_only
 async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     coord: AutomationCoordinator = context.bot_data["coord"]
-    await store.clear_accounts()
-    coord.acc_total = 0
-    await update.message.reply_text("🗑️ Đã xóa toàn bộ danh sách tài khoản chờ nhập code.")
+    game, _ = _split_game(_args_text(update))
+    games = [game] if game else list(GAMES)
+    for g in games:
+        await store.clear_accounts(g)
+        coord.lanes[g].acc_total = 0
+    await update.message.reply_text("🗑️ Đã xóa toàn bộ TK chờ nhập code của: " + ", ".join(GAMES[g] for g in games))
 
 
 @admin_only
 async def cmd_codes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     coord: AutomationCoordinator = context.bot_data["coord"]
-    waiting = sorted(coord.queued_codes)
-    await update.message.reply_text(
-        f"🎟️ Code đang chờ nhập ({len(waiting)}): " + (", ".join(waiting) if waiting else "không có")
-        + f"\nĐã dùng trong phiên này: {len(coord.used_codes)}"
-    )
+    parts = []
+    for g, lane in coord.lanes.items():
+        waiting = sorted(lane.queued_codes)
+        parts.append(
+            f"🎟️ [{GAMES[g]}] Code đang chờ nhập ({len(waiting)}): " + (", ".join(waiting) if waiting else "không có")
+            + f"\nĐã dùng trong phiên này: {len(lane.used_codes)}"
+        )
+    await update.message.reply_text("\n\n".join(parts))
 
 
 @admin_only
@@ -2211,15 +2515,18 @@ async def cmd_delgroup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 @admin_only
 async def cmd_tabs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     coord: AutomationCoordinator = context.bot_data["coord"]
-    coord.spawn(coord.web_pool.start())
-    await update.message.reply_text("🌐 Đang mở lại các tab, xem kết quả bằng /status.")
+    for lane in coord.lanes.values():
+        coord.spawn(lane.web_pool.start())
+    await update.message.reply_text("🌐 Đang mở lại các tab (8KBET + V79), xem kết quả bằng /status.")
 
 
 @admin_only
 async def cmd_resetcode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     coord: AutomationCoordinator = context.bot_data["coord"]
-    n = len(coord.used_codes)
-    coord.used_codes.clear()
+    n = 0
+    for lane in coord.lanes.values():
+        n += len(lane.used_codes)
+        lane.used_codes.clear()
     await update.message.reply_text(f"♻️ Đã xóa {n} code đã dùng, các code này có thể nhập lại.")
 
 
@@ -2233,10 +2540,10 @@ async def cmd_thoat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 BOT_COMMANDS = [
     BotCommand("menu", "Mở menu"),
     BotCommand("status", "Trạng thái bot"),
-    BotCommand("list", "Danh sách TK chờ"),
-    BotCommand("add", "Thêm TK: /add tk1 tk2"),
-    BotCommand("huy", "Hủy đợt / hủy TK: /huy [tk|all]"),
-    BotCommand("clear", "Xóa toàn bộ TK"),
+    BotCommand("list", "Danh sách TK chờ: /list [v79]"),
+    BotCommand("add", "Thêm TK: /add [v79] tk1 tk2"),
+    BotCommand("huy", "Hủy đợt / hủy TK: /huy [v79] [tk|all]"),
+    BotCommand("clear", "Xóa toàn bộ TK: /clear [v79]"),
     BotCommand("codes", "Code đang chờ nhập"),
     BotCommand("logs", "Lịch sử nhập code"),
     BotCommand("groups", "Nhóm theo dõi"),
@@ -2250,7 +2557,7 @@ BOT_COMMANDS = [
 
 
 async def on_admin_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin gửi ảnh/video thẳng cho bot để quét và nhập code ngay (dùng để thử, không cần chờ nhóm)."""
+    """Admin gửi ảnh/video thẳng cho bot để quét và nhập code 8KBET ngay (dùng để thử, không cần chờ nhóm)."""
     if not is_admin(update) or not update.message:
         return
     coord: Optional[AutomationCoordinator] = context.bot_data.get("coord")
@@ -2275,7 +2582,7 @@ async def on_admin_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not kind or not tg_file:
         return
 
-    await msg.reply_text("📥 Đã nhận file, đang quét code...")
+    await msg.reply_text("📥 Đã nhận file, đang quét code 8KBET...")
     start_ts = time.monotonic()
     with tempfile.TemporaryDirectory() as tmpdir:
         path = os.path.join(tmpdir, "media" + (".jpg" if kind == "image" else ".mp4"))
@@ -2295,7 +2602,8 @@ async def _finish_login(update: Update, coord: AutomationCoordinator, client: Te
     coord.login_state.clear()
     coord.tele_client = client
     ok, msg = await coord.refresh_groups()
-    coord.spawn(coord.web_pool.start())
+    for lane in coord.lanes.values():
+        coord.spawn(lane.web_pool.start())
     await update.message.reply_text(
         f"✅ Đăng nhập & lưu session thành công!\n{msg}",
         reply_markup=main_menu_keyboard(),
@@ -2304,7 +2612,11 @@ async def _finish_login(update: Update, coord: AutomationCoordinator, client: Te
 
 async def post_init(app: Application) -> None:
     await store.init_db()
-    coord = AutomationCoordinator(app)
+    host = BrowserHost(HEADLESS_BROWSER)
+    coord = AutomationCoordinator(app, "8k", host)          # đối tượng chính: userbot + quét ảnh/video 8KBET
+    v79 = AutomationCoordinator(app, "v79", host)           # đối tượng V79: tab + hàng đợi riêng
+    coord.lanes = {"8k": coord, "v79": v79}
+    v79.lanes = coord.lanes
     app.bot_data["coord"] = coord
 
     try:
@@ -2313,6 +2625,7 @@ async def post_init(app: Application) -> None:
         logger.warning("Không đặt được menu lệnh: %s", exc)
 
     coord.spawn(coord.warm_up_tabs())
+    coord.spawn(v79.warm_up_tabs())
     coord.spawn(asyncio.to_thread(warm_up_ocr))
 
     try:
@@ -2320,16 +2633,21 @@ async def post_init(app: Application) -> None:
     except Exception as exc:
         logger.exception("Lỗi khởi động userbot")
         ok, msg = False, f"Lỗi khởi động userbot: {exc}"
-    await coord.notify_admin(f"🚀 Bot đã khởi động.\n• Trạng thái: {msg} (Ready={ok})")
+    await coord.notify_admin(f"🚀 Bot đã khởi động (8KBET + V79).\n• Trạng thái: {msg} (Ready={ok})")
 
 
 async def post_shutdown(app: Application) -> None:
     coord: Optional[AutomationCoordinator] = app.bot_data.get("coord")
     if coord:
-        for t in list(coord._bg_tasks):
-            t.cancel()
+        for lane in coord.lanes.values():
+            for t in list(lane._bg_tasks):
+                t.cancel()
+            try:
+                await lane.web_pool.close()
+            except Exception:
+                pass
         try:
-            await coord.web_pool.close()
+            await coord.host.close()
         except Exception:
             pass
         if coord.tele_client:
