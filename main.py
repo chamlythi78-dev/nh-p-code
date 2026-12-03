@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import logging
 import os
 import re
@@ -13,7 +14,7 @@ import numpy as np
 import psycopg
 from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 from rapidocr_onnxruntime import RapidOCR
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -449,7 +450,25 @@ class PostgresStore:
                 )
                 conn.commit()
 
+    def recent_logs_sync(self, n: int) -> List[Tuple[str, str, str]]:
+        n = max(1, min(int(n), 30))
+        if self.use_pg:
+            with self._connect_pg() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT account_name, code_value, note_text FROM scan_logs ORDER BY id DESC LIMIT %s;", (n,)
+                    )
+                    return [(str(r[0]), str(r[1]), str(r[2])) for r in cur.fetchall()]
+        with self._connect_sqlite() as conn:
+            rows = conn.execute(
+                "SELECT account_name, code_value, note_text FROM scan_logs ORDER BY id DESC LIMIT ?", (n,)
+            ).fetchall()
+            return [(str(r["account_name"]), str(r["code_value"]), str(r["note_text"])) for r in rows]
+
     # ------------------------------ Bản async ------------------------------
+    async def recent_logs(self, n: int) -> List[Tuple[str, str, str]]:
+        return await asyncio.to_thread(self.recent_logs_sync, n)
+
     async def init_db(self) -> None:
         async with self._lock:
             await asyncio.to_thread(self.init_db_sync)
@@ -506,7 +525,10 @@ store = PostgresStore(DATABASE_URL)
 # ==============================================================================
 # OCR: TÌM CODE CHUẨN 8 KÝ TỰ TRONG ẢNH / KHUNG HÌNH VIDEO
 # ==============================================================================
-OCR_WORKERS = 4
+OCR_WORKERS = max(1, int(os.getenv("OCR_WORKERS", "2")))      # ít luồng = đỡ tranh CPU trên máy ít nhân
+FAST_SIDE = int(os.getenv("OCR_FAST_SIDE", "960"))             # lần quét nhanh: cạnh dài tối đa (px)
+BIG_SIDE = int(os.getenv("OCR_BIG_SIDE", "1600"))               # lần quét lại độ phân giải cao (chỉ khi lần nhanh không ra code)
+VERIFY_ALL = os.getenv("OCR_VERIFY_ALL", "0") == "1"            # 1 = đọc lại mọi dòng (chậm hơn, kỹ hơn)
 _ocr_pool = ThreadPoolExecutor(OCR_WORKERS)
 _tls = threading.local()
 
@@ -629,19 +651,41 @@ def _looks_like_code_line(txt: str) -> bool:
     return False
 
 
-def detect_lines(img: np.ndarray) -> Tuple[np.ndarray, List[Tuple[Tuple[int, int, int, int], str]]]:
-    """Dò tất cả dòng chữ trong ảnh (không phụ thuộc màu chữ). Trả về (ảnh đã phóng to, [(box, chữ)])."""
-    h0, w0 = img.shape[:2]
-    if max(h0, w0) > 1280:  # ảnh/khung video quá lớn: thu nhỏ cho dò nhanh hơn
-        f = 1280.0 / max(h0, w0)
-        img = cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
-    up = _upscale(img, min_long=1200, max_factor=3.0)
-    res, _ = _engine()(up, use_cls=False)
-    items: List[Tuple[Tuple[int, int, int, int], str]] = []
+def _fit(img: np.ndarray, side: int) -> np.ndarray:
+    """Đưa ảnh về cỡ vừa đủ cho OCR: thu nhỏ nếu lớn hơn `side`, chỉ phóng to khi ảnh quá nhỏ."""
+    h, w = img.shape[:2]
+    long_side = max(h, w)
+    if long_side > side:
+        f = side / float(long_side)
+        return cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+    if long_side < 640:
+        f = min(2.0, 640.0 / float(long_side))
+        return cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
+    return img
+
+
+def detect_lines(
+    img: np.ndarray, side: int = FAST_SIDE
+) -> Tuple[np.ndarray, List[str], List[Tuple[Tuple[int, int, int, int], str]]]:
+    """
+    1 lần dò + đọc cả ảnh (đã có chữ của từng dòng nên KHÔNG đọc lại nữa nếu dòng đã rõ ràng).
+    Trả về (ảnh đã chỉnh cỡ, [code chắc chắn], [dòng còn nghi ngờ cần đọc lại kỹ]).
+    Dòng "chắc chắn" = sau khi bỏ dấu/khoảng trắng dài đúng 8 ký tự * số code (không dư ký tự lạ).
+    """
+    im = _fit(img, side)
+    res, _ = _engine()(im, use_cls=False)
+    sure: List[str] = []
+    doubtful: List[Tuple[Tuple[int, int, int, int], str]] = []
     for it in res or []:
         try:
             pts, txt = it[0], str(it[1])
         except Exception:
+            continue
+        codes, exact = extract_codes(txt)
+        if codes and exact and not VERIFY_ALL:
+            for c in codes:
+                if c not in sure:
+                    sure.append(c)
             continue
         if not _looks_like_code_line(txt):
             continue
@@ -650,10 +694,9 @@ def detect_lines(img: np.ndarray) -> Tuple[np.ndarray, List[Tuple[Tuple[int, int
         x0, x1, y0, y1 = max(0, min(xs)), max(xs), max(0, min(ys)), max(ys)
         if x1 - x0 < 20 or y1 - y0 < 8:
             continue
-        items.append(((x0, y0, x1 - x0, y1 - y0), txt))
-    # dòng đã trông giống code (bắt đầu 8K/BK...) đọc trước để ra code sớm nhất
-    items.sort(key=lambda it: 0 if extract_codes(it[1])[0] else 1)
-    return up, items
+        doubtful.append(((x0, y0, x1 - x0, y1 - y0), txt))
+    doubtful.sort(key=lambda it: 0 if extract_codes(it[1])[0] else 1)
+    return im, sure, doubtful
 
 
 def verify_line(up: np.ndarray, box: Tuple[int, int, int, int], first_text: str) -> List[str]:
@@ -948,6 +991,7 @@ class AutomationCoordinator:
         self.active_scans = 0
         self.fresh_pending = 0
         self.acc_total = 0                                 # số TK đang chờ nhập code (cache, làm mới mỗi lần quét)
+        self.cancel_epoch = 0                              # tăng lên mỗi lần /huy để dừng các đợt quét/nhập đang chạy
         self.used_codes: Set[str] = set()
         self.listening = False
         self.group_entities: Dict[int, object] = {}       # peer_id -> entity của các nhóm đang theo dõi
@@ -1187,63 +1231,102 @@ class AutomationCoordinator:
             logger.exception("Không đọc được số TK chờ")
         return self.codes_needed()
 
+    def cancel_pending(self) -> int:
+        """Hủy đợt hiện tại: dừng quét, bỏ hết code đang chờ nhập. Trả về số code đã bỏ. TK giữ nguyên."""
+        self.cancel_epoch += 1
+        while True:
+            try:
+                self.code_q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        n = len(self.queued_codes)
+        self.queued_codes.clear()
+        self.fresh_pending = 0
+        return n
+
     def codes_needed(self) -> int:
         """Số code còn cần = số TK chờ - số code đã nằm trong hàng đợi/đang nhập."""
         return max(0, self.acc_total - len(self.queued_codes))
 
     async def scan_image_array(
-        self, img: np.ndarray, start_ts: float, known: Set[str], fallback: bool = True
+        self,
+        img: np.ndarray,
+        start_ts: float,
+        known: Set[str],
+        fallback: bool = True,
+        ep: Optional[int] = None,
     ) -> List[str]:
         """
-        Dò từng dòng chữ, đọc lại mỗi dòng nhiều lần rồi bỏ phiếu. Dòng nào xong là nhập code ngay.
-        `known` là tập code đã thấy trong cùng 1 ảnh/video để không báo trùng. Trả về code MỚI.
+        Quét nhanh: 1 lần dò+đọc cả ảnh ở cỡ nhỏ, dòng nào rõ ràng thì nhập code ngay, không đọc lại.
+        Chỉ khi không ra code (và là ảnh, không phải khung video) mới quét lại ở độ phân giải cao hơn,
+        và chỉ đọc kỹ thêm những dòng còn nghi ngờ. `known` là code đã thấy trong cùng ảnh/video.
         """
         loop = asyncio.get_running_loop()
-        up, items = await loop.run_in_executor(_ocr_pool, detect_lines, img)
-        logger.info("Dò được %d dòng chữ sau %.2fs", len(items), time.monotonic() - start_ts)
-
+        if ep is None:
+            ep = self.cancel_epoch
         new: List[str] = []
-        if self.codes_needed() <= 0:
-            return new
-        futs = [loop.run_in_executor(_ocr_pool, verify_line, up, box, txt) for box, txt in items]
-        try:
-            for fut in asyncio.as_completed(futs):
-                try:
-                    codes = await fut
-                except Exception:
-                    logger.exception("Lỗi đọc 1 dòng")
-                    continue
-                fresh = [c for c in codes if c not in known]
-                if not fresh:
-                    continue
-                # chỉ lấy đủ số code còn cần, quét được code nào là nhập luôn code đó
-                fresh = fresh[: self.codes_needed()]
-                if not fresh:
-                    break
-                known.update(fresh)
-                new.extend(fresh)
-                logger.info("Code %s sau %.2fs", fresh, time.monotonic() - start_ts)
-                await self.add_codes(fresh)
-                if self.codes_needed() <= 0:
-                    break  # đủ code cho số TK đang chờ -> không quét thêm
-        finally:
-            for f in futs:
-                f.cancel()  # bỏ các dòng chưa kịp đọc
 
-        if not new and not known and fallback and self.codes_needed() > 0:
+        def stop() -> bool:
+            return self.cancel_epoch != ep or self.codes_needed() <= 0
+
+        async def take(codes: List[str]) -> None:
+            fresh = [c for c in codes if c not in known][: self.codes_needed()]
+            if not fresh or self.cancel_epoch != ep:
+                return
+            known.update(fresh)
+            new.extend(fresh)
+            logger.info("Code %s sau %.2fs", fresh, time.monotonic() - start_ts)
+            await self.add_codes(fresh)
+
+        sides = [FAST_SIDE]
+        if fallback and max(img.shape[:2]) > FAST_SIDE:
+            sides.append(min(BIG_SIDE, max(img.shape[:2])))
+
+        saw_doubt = False
+        for side in sides:
+            if stop():
+                break
+            up, sure, doubtful = await loop.run_in_executor(_ocr_pool, detect_lines, img, side)
+            logger.info(
+                "Dò cỡ %dpx: %d code chắc, %d dòng nghi ngờ, sau %.2fs",
+                side, len(sure), len(doubtful), time.monotonic() - start_ts,
+            )
+            saw_doubt = saw_doubt or bool(doubtful)
+            await take(sure)
+            if stop():
+                break
+            if doubtful:
+                futs = [loop.run_in_executor(_ocr_pool, verify_line, up, box, txt) for box, txt in doubtful]
+                try:
+                    for fut in asyncio.as_completed(futs):
+                        try:
+                            codes = await fut
+                        except Exception:
+                            logger.exception("Lỗi đọc 1 dòng")
+                            continue
+                        await take(codes)
+                        if stop():
+                            break
+                finally:
+                    for f in futs:
+                        f.cancel()  # bỏ các dòng chưa kịp đọc
+            if new:
+                break  # đã có code, không cần quét lại độ phân giải cao hơn
+
+        if not new and fallback and saw_doubt and not stop():
             try:
                 codes = await loop.run_in_executor(_ocr_pool, ocr_fallback, img)
             except Exception:
                 logger.exception("Lỗi quét dự phòng")
                 codes = []
-            fresh = [c for c in codes if c not in known][: self.codes_needed()]
-            if fresh:
-                known.update(fresh)
-                new.extend(fresh)
-                await self.add_codes(fresh)
+            await take(codes)
         return new
 
-    async def _report_scan(self, label_vi: str, known: Set[str], start_ts: float) -> None:
+    async def _report_scan(
+        self, label_vi: str, known: Set[str], start_ts: float, ep: Optional[int] = None
+    ) -> None:
+        if ep is not None and self.cancel_epoch != ep:
+            return  # đã bị /huy, không báo nữa
         elapsed = time.monotonic() - start_ts
         if known:
             self.spawn(self.notify_admin(f"🔍 Quét được {len(known)} code ({elapsed:.1f}s): " + ", ".join(sorted(known))))
@@ -1254,6 +1337,7 @@ class AutomationCoordinator:
 
     async def scan_image_bytes(self, data: bytes, start_ts: float) -> None:
         self.active_scans += 1
+        ep = self.cancel_epoch
         try:
             await self.refresh_need()
             self._ensure_session()
@@ -1262,8 +1346,8 @@ class AutomationCoordinator:
                 self.spawn(self.notify_admin("⚠️ Không đọc được file ảnh."))
                 return
             known: Set[str] = set()
-            await self.scan_image_array(img, start_ts, known)
-            await self._report_scan("hình ảnh", known, start_ts)
+            await self.scan_image_array(img, start_ts, known, ep=ep)
+            await self._report_scan("hình ảnh", known, start_ts, ep)
         finally:
             self.active_scans -= 1
 
@@ -1278,6 +1362,7 @@ class AutomationCoordinator:
         if not client:
             return
         self.active_scans += 1
+        ep = self.cancel_epoch
         known: Set[str] = set()
         try:
             await self.refresh_need()
@@ -1301,15 +1386,17 @@ class AutomationCoordinator:
                 idle = 0
                 try:
                     while True:
+                        if self.cancel_epoch != ep:
+                            break
                         finished = done.is_set()
                         size = os.path.getsize(path) if os.path.exists(path) else 0
                         if finished or size - last_size >= VIDEO_MIN_GROW:
                             last_size = size
                             frames = await asyncio.to_thread(grab_new_frames, path, state, finished)
                             for fr in frames:
-                                if self.codes_needed() <= 0:
+                                if self.codes_needed() <= 0 or self.cancel_epoch != ep:
                                     break
-                                new = await self.scan_image_array(fr, start_ts, known, fallback=False)
+                                new = await self.scan_image_array(fr, start_ts, known, fallback=False, ep=ep)
                                 idle = 0 if new else idle + 1
                             if frames:
                                 logger.info(
@@ -1334,7 +1421,7 @@ class AutomationCoordinator:
                         pass
                     except Exception as exc:
                         logger.warning("Tải video lỗi: %s", exc)
-            await self._report_scan("video", known, start_ts)
+            await self._report_scan("video", known, start_ts, ep)
         except Exception:
             logger.exception("Lỗi quét video")
             self.spawn(self.notify_admin("⚠️ Lỗi khi quét video."))
@@ -1344,16 +1431,17 @@ class AutomationCoordinator:
     async def scan_video_file(self, media_path: str, start_ts: float) -> None:
         """Video admin gửi thẳng cho bot (đã có đủ file trên đĩa)."""
         self.active_scans += 1
+        ep = self.cancel_epoch
         try:
             await self.refresh_need()
             self._ensure_session()
             known: Set[str] = set()
             frames = await asyncio.to_thread(grab_new_frames, media_path, {}, True)
             for fr in frames:
-                if self.codes_needed() <= 0:
+                if self.codes_needed() <= 0 or self.cancel_epoch != ep:
                     break
-                await self.scan_image_array(fr, start_ts, known, fallback=False)
-            await self._report_scan("video", known, start_ts)
+                await self.scan_image_array(fr, start_ts, known, fallback=False, ep=ep)
+            await self._report_scan("video", known, start_ts, ep)
         finally:
             self.active_scans -= 1
 
@@ -1484,12 +1572,13 @@ class AutomationCoordinator:
                 stats["fail"].append((account, code, note))
 
             elif status == "bad_account":
-                self.code_q.put_nowait((code, attempt))  # code chuyển cho TK khác, TK giữ lại
+                if code in self.queued_codes:  # chưa bị /huy thì chuyển code cho TK khác, TK giữ lại
+                    self.code_q.put_nowait((code, attempt))
                 stats["bad_account"].append(account)
 
             else:
                 stats["error"].append((account, code, note))
-                if attempt < 1:
+                if attempt < 1 and code in self.queued_codes:
                     self.code_q.put_nowait((code, attempt + 1))
                 else:
                     self.used_codes.add(code)
@@ -1516,6 +1605,10 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton("📋 Xem danh sách TK", callback_data="list_accounts"),
                 InlineKeyboardButton("🗑️ Xóa toàn bộ TK", callback_data="clear_accounts"),
+            ],
+            [
+                InlineKeyboardButton("📊 Trạng thái", callback_data="status"),
+                InlineKeyboardButton("🛑 Hủy đợt nhập", callback_data="cancel_job"),
             ],
         ]
     )
@@ -1620,10 +1713,18 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         elif data == "clear_accounts":
             await store.clear_accounts()
+            coord.acc_total = 0
             await query.message.reply_text(
                 "🗑️ Đã xóa toàn bộ danh sách tài khoản chờ nhập code.",
                 reply_markup=main_menu_keyboard(),
             )
+
+        elif data == "status":
+            await query.message.reply_text(await build_status_text(coord))
+
+        elif data == "cancel_job":
+            n = coord.cancel_pending()
+            await query.message.reply_text(f"🛑 Đã hủy đợt hiện tại: dừng quét, bỏ {n} code đang chờ. TK vẫn giữ nguyên.")
 
         elif data == "back_menu":
             await query.message.reply_text("Chọn chức năng bên dưới:", reply_markup=main_menu_keyboard())
@@ -1803,6 +1904,242 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
 
+HELP_TEXT = (
+    "📖 LỆNH ADMIN\n"
+    "/menu – mở menu nút bấm\n"
+    "/status – trạng thái bot\n"
+    "/list – danh sách TK đang chờ nhập code\n"
+    "/add tk1 tk2 … – thêm TK (cách nhau bằng dấu cách hoặc xuống dòng)\n"
+    "/huy – HỦY ĐỢT đang chạy: dừng quét, bỏ code đang chờ (TK giữ nguyên)\n"
+    "/huy tk1 tk2 – hủy TK khỏi danh sách chờ\n"
+    "/huy all – hủy toàn bộ TK\n"
+    "/xoa tk1 – như /huy tk1\n"
+    "/clear – xóa toàn bộ TK\n"
+    "/codes – code đang chờ nhập\n"
+    "/logs [n] – n lần nhập gần nhất (mặc định 10)\n"
+    "/groups – nhóm đang theo dõi\n"
+    "/addgroup link … – thêm nhóm theo dõi\n"
+    "/delgroup số – xóa nhóm theo số thứ tự trong /groups\n"
+    "/tabs – mở lại các tab trình duyệt\n"
+    "/resetcode – cho phép nhập lại các code đã dùng\n"
+    "/thoat – thoát thao tác đang nhập dở (đăng ký API, thêm nhóm…)"
+)
+
+
+def admin_only(fn):
+    @functools.wraps(fn)
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not is_admin(update) or not update.message:
+            return None
+        return await fn(update, context)
+
+    return wrapper
+
+
+def _args_text(update: Update) -> str:
+    parts = (update.message.text or "").split(None, 1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+def _split_items(text: str) -> List[str]:
+    return [x for x in re.split(r"[\s,;]+", text) if x]
+
+
+async def build_status_text(coord: AutomationCoordinator) -> str:
+    accs = await store.load_accounts()
+    groups = await store.list_groups()
+    return (
+        "📊 TRẠNG THÁI\n"
+        f"• Lưu trữ: {'PostgreSQL' if store.use_pg else 'SQLite'}\n"
+        f"• Nick Tele: {'đang theo dõi ' + str(len(coord.group_entities)) + '/' + str(len(groups)) + ' nhóm' if coord.listening else 'chưa chạy'}\n"
+        f"• Tab: {coord.web_pool.ready_count()}/{NUM_TABS}\n"
+        f"• TK chờ nhập code: {len(accs)}\n"
+        f"• Code đang chờ nhập: {len(coord.queued_codes)}\n"
+        f"• Đang quét: {coord.active_scans} | Đang nhập: {'có' if coord.session_running else 'không'}"
+    )
+
+
+@admin_only
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(HELP_TEXT)
+
+
+@admin_only
+async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text("Chọn chức năng bên dưới:", reply_markup=main_menu_keyboard())
+
+
+@admin_only
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(await build_status_text(context.bot_data["coord"]))
+
+
+@admin_only
+async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    accs = await store.load_accounts()
+    if not accs:
+        await update.message.reply_text("Chưa có tài khoản nào đang chờ nhập code.")
+        return
+    body = "\n".join(f"{i + 1}. {a}" for i, a in enumerate(accs))
+    await update.message.reply_text(f"📋 TK chờ nhập code ({len(accs)}):\n{body}")
+
+
+@admin_only
+async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    items = _split_items(_args_text(update))
+    if not items:
+        await update.message.reply_text("Dùng: /add tk1 tk2 tk3  (hoặc mỗi TK 1 dòng)")
+        return
+    added, all_accs = await store.append_accounts(items)
+    context.bot_data["coord"].acc_total = len(all_accs)
+    added_str = ", ".join(added) if added else "(không có TK mới – đã tồn tại hết)"
+    await update.message.reply_text(f"✅ Thêm {len(added)} TK: {added_str}\nTổng đang chờ: {len(all_accs)}")
+
+
+@admin_only
+async def cmd_huy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/huy = hủy đợt đang chạy · /huy tk… = hủy TK khỏi danh sách chờ · /huy all = hủy hết TK."""
+    coord: AutomationCoordinator = context.bot_data["coord"]
+    arg = _args_text(update)
+
+    if not arg:
+        n = coord.cancel_pending()
+        left = len(await store.load_accounts())
+        await update.message.reply_text(
+            f"🛑 Đã hủy đợt hiện tại: dừng quét, bỏ {n} code đang chờ nhập.\nTK vẫn giữ nguyên ({left} TK)."
+        )
+        return
+
+    if arg.lower() in ("all", "tatca", "tất cả"):
+        coord.cancel_pending()
+        await store.clear_accounts()
+        coord.acc_total = 0
+        await update.message.reply_text("🛑 Đã hủy đợt hiện tại và xóa toàn bộ TK chờ nhập code.")
+        return
+
+    existing = {a.casefold(): a for a in await store.load_accounts()}
+    removed: List[str] = []
+    missing: List[str] = []
+    for name in _split_items(arg):
+        real = existing.pop(name.casefold(), None)
+        if real:
+            await store.remove_account(real)
+            removed.append(real)
+        else:
+            missing.append(name)
+    coord.acc_total = max(0, coord.acc_total - len(removed))
+    lines = []
+    if removed:
+        lines.append("🗑️ Đã hủy TK: " + ", ".join(removed))
+    if missing:
+        lines.append("⚠️ Không có trong danh sách chờ: " + ", ".join(missing))
+    lines.append(f"Còn {len(existing)} TK chờ nhập code.")
+    await update.message.reply_text("\n".join(lines))
+
+
+@admin_only
+async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    coord: AutomationCoordinator = context.bot_data["coord"]
+    await store.clear_accounts()
+    coord.acc_total = 0
+    await update.message.reply_text("🗑️ Đã xóa toàn bộ danh sách tài khoản chờ nhập code.")
+
+
+@admin_only
+async def cmd_codes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    coord: AutomationCoordinator = context.bot_data["coord"]
+    waiting = sorted(coord.queued_codes)
+    await update.message.reply_text(
+        f"🎟️ Code đang chờ nhập ({len(waiting)}): " + (", ".join(waiting) if waiting else "không có")
+        + f"\nĐã dùng trong phiên này: {len(coord.used_codes)}"
+    )
+
+
+@admin_only
+async def cmd_logs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    arg = _args_text(update)
+    n = int(arg) if arg.isdigit() else 10
+    rows = await store.recent_logs(n)
+    if not rows:
+        await update.message.reply_text("Chưa có lịch sử nhập code.")
+        return
+    await update.message.reply_text("🧾 Lịch sử gần nhất:\n" + "\n".join(f"• {a} ← {c}: {note}" for a, c, note in rows))
+
+
+@admin_only
+async def cmd_groups(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text, kb = await groups_text_and_keyboard()
+    await update.message.reply_text(text, reply_markup=kb)
+
+
+@admin_only
+async def cmd_addgroup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    coord: AutomationCoordinator = context.bot_data["coord"]
+    links = [normalize_group_link(x) for x in _split_items(_args_text(update))]
+    links = [l for l in links if l]
+    if not links:
+        await update.message.reply_text("Dùng: /addgroup https://t.me/ten_nhom  (hoặc @ten_nhom, link mời t.me/+...)")
+        return
+    added = await store.add_groups(links)
+    ok, msg = await coord.refresh_groups()
+    await update.message.reply_text(f"✅ Đã thêm {len(added)} nhóm mới.\n{msg}")
+
+
+@admin_only
+async def cmd_delgroup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    coord: AutomationCoordinator = context.bot_data["coord"]
+    arg = _args_text(update)
+    groups = await store.list_groups()
+    if not arg.isdigit() or not (1 <= int(arg) <= len(groups)):
+        await update.message.reply_text("Dùng: /delgroup <số thứ tự>. Xem số trong /groups")
+        return
+    gid, link = groups[int(arg) - 1]
+    await store.remove_group(gid)
+    ok, msg = await coord.refresh_groups()
+    await update.message.reply_text(f"🗑️ Đã xóa nhóm {link}\n{msg}")
+
+
+@admin_only
+async def cmd_tabs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    coord: AutomationCoordinator = context.bot_data["coord"]
+    coord.spawn(coord.web_pool.start())
+    await update.message.reply_text("🌐 Đang mở lại các tab, xem kết quả bằng /status.")
+
+
+@admin_only
+async def cmd_resetcode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    coord: AutomationCoordinator = context.bot_data["coord"]
+    n = len(coord.used_codes)
+    coord.used_codes.clear()
+    await update.message.reply_text(f"♻️ Đã xóa {n} code đã dùng, các code này có thể nhập lại.")
+
+
+@admin_only
+async def cmd_thoat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    coord: AutomationCoordinator = context.bot_data["coord"]
+    coord.login_state.clear()
+    await update.message.reply_text("↩️ Đã thoát thao tác đang nhập dở.", reply_markup=main_menu_keyboard())
+
+
+BOT_COMMANDS = [
+    BotCommand("menu", "Mở menu"),
+    BotCommand("status", "Trạng thái bot"),
+    BotCommand("list", "Danh sách TK chờ"),
+    BotCommand("add", "Thêm TK: /add tk1 tk2"),
+    BotCommand("huy", "Hủy đợt / hủy TK: /huy [tk|all]"),
+    BotCommand("clear", "Xóa toàn bộ TK"),
+    BotCommand("codes", "Code đang chờ nhập"),
+    BotCommand("logs", "Lịch sử nhập code"),
+    BotCommand("groups", "Nhóm theo dõi"),
+    BotCommand("addgroup", "Thêm nhóm"),
+    BotCommand("delgroup", "Xóa nhóm theo số"),
+    BotCommand("tabs", "Mở lại tab"),
+    BotCommand("resetcode", "Cho nhập lại code đã dùng"),
+    BotCommand("thoat", "Thoát thao tác dở"),
+    BotCommand("help", "Danh sách lệnh"),
+]
+
+
 async def on_admin_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin gửi ảnh/video thẳng cho bot để quét và nhập code ngay (dùng để thử, không cần chờ nhóm)."""
     if not is_admin(update) or not update.message:
@@ -1861,6 +2198,11 @@ async def post_init(app: Application) -> None:
     coord = AutomationCoordinator(app)
     app.bot_data["coord"] = coord
 
+    try:
+        await app.bot.set_my_commands(BOT_COMMANDS)
+    except Exception as exc:
+        logger.warning("Không đặt được menu lệnh: %s", exc)
+
     coord.spawn(coord.warm_up_tabs())
     coord.spawn(asyncio.to_thread(warm_up_ocr))
 
@@ -1902,6 +2244,21 @@ def main() -> None:
         .build()
     )
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("menu", cmd_menu))
+    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("list", cmd_list))
+    app.add_handler(CommandHandler("add", cmd_add))
+    app.add_handler(CommandHandler(["huy", "xoa"], cmd_huy))
+    app.add_handler(CommandHandler("clear", cmd_clear))
+    app.add_handler(CommandHandler("codes", cmd_codes))
+    app.add_handler(CommandHandler("logs", cmd_logs))
+    app.add_handler(CommandHandler("groups", cmd_groups))
+    app.add_handler(CommandHandler("addgroup", cmd_addgroup))
+    app.add_handler(CommandHandler("delgroup", cmd_delgroup))
+    app.add_handler(CommandHandler("tabs", cmd_tabs))
+    app.add_handler(CommandHandler("resetcode", cmd_resetcode))
+    app.add_handler(CommandHandler("thoat", cmd_thoat))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text_message))
     app.add_handler(
