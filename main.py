@@ -99,6 +99,55 @@ def classify_result(note: str) -> str:
     return "error"
 
 
+_CONF_T1 = ["0Oo", "1lI", "5S", "2Z", "8B"]                               # nhầm chữ/số hay gặp nhất
+_CONF_T2 = ["Jj", "Cc", "Kk", "Pp", "Ss", "Uu", "Vv", "Ww", "Xx", "Zz", "Yy"]  # nhầm hoa/thường
+
+
+def is_wrong_code(note: str) -> bool:
+    """Web báo code SAI/không tồn tại (khác với 'đã được sử dụng', 'hết hạn')."""
+    t = (note or "").lower()
+    return any(k in t for k in ("code sai", "sai code", "sai mã", "mã sai", "không tồn tại", "khong ton tai", "không đúng"))
+
+
+def _alt_chars(ch: str) -> List[Tuple[str, int]]:
+    out: List[Tuple[str, int]] = []
+    for g in _CONF_T1:
+        if ch in g:
+            out += [(c, 1) for c in g if c != ch]
+    for g in _CONF_T2:
+        if ch in g:
+            out += [(c, 2) for c in g if c != ch]
+    return out
+
+
+def code_variants(code: str, limit: int) -> List[str]:
+    """Các cách sửa ký tự dễ nhầm (0/O/o, 1/l/I, J/j...) theo thứ tự đáng thử nhất: đổi 1 ký tự trước, rồi đổi 2 ký tự."""
+    if limit <= 0 or len(code) < 3:
+        return []
+    head, tail = code[:2], code[2:]
+    singles = sorted((cost, i, c) for i, ch in enumerate(tail) for c, cost in _alt_chars(ch))
+    found: Dict[str, Tuple[int, int]] = {}
+
+    def put(v: str, cost: int) -> None:
+        v = head + v
+        if v != code and v not in found:
+            found[v] = (cost, len(found))
+
+    for cost, i, c in singles:
+        put(tail[:i] + c + tail[i + 1 :], cost)
+    for n, (c1, i1, x1) in enumerate(singles):
+        for c2, i2, x2 in singles[n + 1 :]:
+            if i1 < i2:
+                t = list(tail)
+                t[i1], t[i2] = x1, x2
+                put("".join(t), c1 + c2 + 1)
+            elif i2 < i1:
+                t = list(tail)
+                t[i1], t[i2] = x1, x2
+                put("".join(t), c1 + c2 + 1)
+    return [v for v, _ in sorted(found.items(), key=lambda kv: kv[1])][:limit]
+
+
 def normalize_group_link(text: str) -> Optional[str]:
     """Chấp nhận: https://t.me/abc, t.me/abc, @abc, abc, https://t.me/+HASH (link mời)."""
     t = (text or "").strip()
@@ -526,11 +575,30 @@ store = PostgresStore(DATABASE_URL)
 # OCR: TÌM CODE CHUẨN 8 KÝ TỰ TRONG ẢNH / KHUNG HÌNH VIDEO
 # ==============================================================================
 OCR_WORKERS = max(1, int(os.getenv("OCR_WORKERS", "2")))      # ít luồng = đỡ tranh CPU trên máy ít nhân
-FAST_SIDE = int(os.getenv("OCR_FAST_SIDE", "960"))             # lần quét nhanh: cạnh dài tối đa (px)
-BIG_SIDE = int(os.getenv("OCR_BIG_SIDE", "1600"))               # lần quét lại độ phân giải cao (chỉ khi lần nhanh không ra code)
-VERIFY_ALL = os.getenv("OCR_VERIFY_ALL", "0") == "1"            # 1 = đọc lại mọi dòng (chậm hơn, kỹ hơn)
+DET_SIDE = int(os.getenv("OCR_DET_SIDE", "960"))                # cạnh dài khi dò vị trí dòng chữ (nhỏ hơn = nhanh hơn)
+REC_SIDE = int(os.getenv("OCR_REC_SIDE", "1600"))               # cạnh dài tối đa của ảnh dùng để đọc chữ (đọc ở độ nét cao)
+VARIANT_TRIES = int(os.getenv("VARIANT_TRIES", "10"))           # web báo "Mã CODE sai" thì thử tối đa N cách sửa ký tự nhầm (0 = tắt)
 _ocr_pool = ThreadPoolExecutor(OCR_WORKERS)
 _tls = threading.local()
+
+
+_det_limit_logged = False
+
+
+def _set_det_limit(eng: RapidOCR, side: int) -> None:
+    """Nếu thư viện cho phép, ép bước dò chữ chạy đúng cỡ `side` (không phóng to thêm). Không được thì bỏ qua."""
+    global _det_limit_logged
+    ok = False
+    try:
+        pre = eng.text_det.preprocess_op
+        pre.limit_side_len = side
+        pre.limit_type = "max"
+        ok = True
+    except Exception:
+        pass
+    if not _det_limit_logged:
+        _det_limit_logged = True
+        logger.info("Ép cỡ dò chữ %dpx: %s", side, "được" if ok else "thư viện không cho chỉnh, dùng mặc định")
 
 
 def _engine() -> RapidOCR:
@@ -611,7 +679,7 @@ def remove_strike(img: np.ndarray) -> np.ndarray:
     h, w = gray.shape
     if h < 12 or w < 40:
         return img
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(15, int(w * 0.6)), 1))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(15, int(w * 0.5)), 1))
     mask = np.zeros_like(gray)
     for flag in (cv2.THRESH_BINARY, cv2.THRESH_BINARY_INV):
         _, b = cv2.threshold(gray, 0, 255, flag | cv2.THRESH_OTSU)
@@ -621,8 +689,8 @@ def remove_strike(img: np.ndarray) -> np.ndarray:
     mask = cv2.bitwise_and(mask, band)
     if cv2.countNonZero(mask) == 0:
         return img
-    mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3)))
-    return cv2.inpaint(img, mask, 2, cv2.INPAINT_TELEA)
+    mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 5)))
+    return cv2.inpaint(img, mask, 3, cv2.INPAINT_TELEA)
 
 
 def _rec(img: np.ndarray) -> Tuple[str, float]:
@@ -644,7 +712,7 @@ def _rec(img: np.ndarray) -> Tuple[str, float]:
 def _looks_like_code_line(txt: str) -> bool:
     """Lọc nhanh: chỉ đọc kỹ những dòng có thể là code (bỏ câu chữ dài/ngắn không liên quan)."""
     c = _alnum(txt)
-    if 7 <= len(c) <= 10:
+    if 6 <= len(c) <= 12:
         return True
     if len(c) > 10 and CODE_FUZZY.search(c):
         return True  # 1 dòng dính nhiều code
@@ -664,48 +732,79 @@ def _fit(img: np.ndarray, side: int) -> np.ndarray:
     return img
 
 
+def _pts_of(it) -> Optional[np.ndarray]:
+    """Lấy 4 điểm của khung chữ từ 1 phần tử kết quả (có hoặc không kèm chữ)."""
+    try:
+        first = np.asarray(it[0], dtype=float)
+        pts = first if first.ndim == 2 else np.asarray(it, dtype=float)
+        return pts if pts.shape == (4, 2) else None
+    except Exception:
+        return None
+
+
 def detect_lines(
-    img: np.ndarray, side: int = FAST_SIDE
-) -> Tuple[np.ndarray, List[str], List[Tuple[Tuple[int, int, int, int], str]]]:
+    img: np.ndarray, det_side: int = DET_SIDE
+) -> Tuple[np.ndarray, List[Tuple[Tuple[int, int, int, int], str]]]:
     """
-    1 lần dò + đọc cả ảnh (đã có chữ của từng dòng nên KHÔNG đọc lại nữa nếu dòng đã rõ ràng).
-    Trả về (ảnh đã chỉnh cỡ, [code chắc chắn], [dòng còn nghi ngờ cần đọc lại kỹ]).
-    Dòng "chắc chắn" = sau khi bỏ dấu/khoảng trắng dài đúng 8 ký tự * số code (không dư ký tự lạ).
+    Bước 1 (nhanh): chỉ DÒ vị trí các dòng chữ trên ảnh nhỏ, chưa đọc chữ.
+    Bước 2 (chính xác) nằm ở verify_line: đọc lại từng dòng ứng viên trên ảnh GỐC độ nét cao.
+    Trả về (ảnh độ nét cao, [(khung trên ảnh độ nét cao, chữ đọc sơ bộ nếu có)]).
     """
-    im = _fit(img, side)
-    res, _ = _engine()(im, use_cls=False)
-    sure: List[str] = []
-    doubtful: List[Tuple[Tuple[int, int, int, int], str]] = []
-    for it in res or []:
-        try:
-            pts, txt = it[0], str(it[1])
-        except Exception:
+    h0, w0 = img.shape[:2]
+    big = img
+    if max(h0, w0) > REC_SIDE:
+        f = REC_SIDE / float(max(h0, w0))
+        big = cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+    small = _fit(big, det_side)
+    sx = big.shape[1] / float(small.shape[1])
+    sy = big.shape[0] / float(small.shape[0])
+
+    eng = _engine()
+    _set_det_limit(eng, det_side)
+
+    raw: List[Tuple[np.ndarray, str]] = []
+    try:
+        res, _ = eng(small, use_det=True, use_cls=False, use_rec=False)  # chỉ dò khung, bỏ bước đọc chữ
+        for it in res or []:
+            pts = _pts_of(it)
+            if pts is not None:
+                raw.append((pts, ""))
+    except Exception:
+        raw = []
+    if not raw:  # thư viện không hỗ trợ chỉ-dò-khung (hoặc không thấy gì): dò + đọc sơ bộ như thường
+        res, _ = eng(small, use_cls=False)
+        for it in res or []:
+            pts = _pts_of(it)
+            txt = str(it[1]) if len(it) > 1 and isinstance(it[1], str) else ""
+            if pts is not None and _looks_like_code_line(txt):
+                raw.append((pts, txt))
+
+    boxes: List[Tuple[Tuple[int, int, int, int], str, float]] = []
+    for pts, txt in raw:
+        x0, x1 = float(pts[:, 0].min()) * sx, float(pts[:, 0].max()) * sx
+        y0, y1 = float(pts[:, 1].min()) * sy, float(pts[:, 1].max()) * sy
+        w, h = x1 - x0, y1 - y0
+        if h < 10 or w < 30:
             continue
-        codes, exact = extract_codes(txt)
-        if codes and exact and not VERIFY_ALL:
-            for c in codes:
-                if c not in sure:
-                    sure.append(c)
+        if not txt and not (2.5 <= w / h <= 9.5):  # code 8 ký tự là dòng ngắn: loại câu dài / mảnh vụn
             continue
-        if not _looks_like_code_line(txt):
-            continue
-        xs = [int(p[0]) for p in pts]
-        ys = [int(p[1]) for p in pts]
-        x0, x1, y0, y1 = max(0, min(xs)), max(xs), max(0, min(ys)), max(ys)
-        if x1 - x0 < 20 or y1 - y0 < 8:
-            continue
-        doubtful.append(((x0, y0, x1 - x0, y1 - y0), txt))
-    doubtful.sort(key=lambda it: 0 if extract_codes(it[1])[0] else 1)
-    return im, sure, doubtful
+        boxes.append(((int(max(0, x0)), int(max(0, y0)), int(w), int(h)), txt, h))
+    if not boxes:
+        return big, []
+
+    # Các dòng code thường cùng cỡ chữ: dòng nào có chiều cao gần số đông thì đọc trước
+    med = float(np.median([b[2] for b in boxes]))
+    boxes.sort(key=lambda b: (0 if extract_codes(b[1])[0] else 1, abs(b[2] - med) / max(med, 1.0), b[0][1]))
+    return big, [(box, txt) for box, txt, _ in boxes]
 
 
 def verify_line(up: np.ndarray, box: Tuple[int, int, int, int], first_text: str) -> List[str]:
     """
-    Đọc lại 1 dòng bằng nhiều phiên bản ảnh (gốc, đã xóa gạch ngang, tăng tương phản) rồi BỎ PHIẾU.
-    Chỉ trả code đúng 8 ký tự chữ/số.
+    Đọc 1 dòng ở độ nét cao. Bản ĐÃ XÓA GẠCH NGANG được tin nhất (bản còn gạch hay đọc nhầm J->j, 0->o...).
+    Hai bản sạch đọc giống nhau thì chốt luôn; khác nhau mới đọc thêm bản gốc rồi bỏ phiếu có trọng số.
     """
     x, y, w, h = box
-    p = max(4, int(h * 0.2))
+    p = max(4, int(h * 0.25))
     crop = up[max(0, y - p) : y + h + p, max(0, x - p) : x + w + p]
     if crop is None or crop.size == 0:
         return []
@@ -714,40 +813,34 @@ def verify_line(up: np.ndarray, box: Tuple[int, int, int, int], first_text: str)
         crop = cv2.resize(crop, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
 
     votes: Dict[str, float] = {}
+    longest = [len(_alnum(first_text))]
 
-    def vote(text: str, weight: float) -> None:
+    def vote(text: str, weight: float) -> List[str]:
         codes, exact = extract_codes(text)
-        factor = 1.0 if exact else 0.5
+        longest.append(len(_alnum(text)))
         for c in codes:
-            votes[c] = votes.get(c, 0.0) + weight * factor
+            votes[c] = votes.get(c, 0.0) + weight * (1.0 if exact else 0.5)
+        return codes
 
-    vote(first_text, 1.0)
-    first_codes = extract_codes(first_text)[0]
-
-    # Đọc lại lần 1 trên ảnh gốc: trùng với lần dò đầu thì chốt luôn (đa số dòng dừng ở đây)
+    vote(first_text, 0.3)
+    clean = remove_strike(crop)
     try:
-        t, conf = _rec(crop)
-        vote(t, max(conf, 0.1))
-        if first_codes and extract_codes(t)[0] == first_codes:
-            return first_codes
+        a = vote(_rec(clean)[0], 1.5)
+        b = vote(_rec(_enhance(clean))[0], 1.0)
+        if a and a == b:
+            return a  # 2 bản sạch đọc giống nhau -> chốt
     except Exception:
         pass
-
-    # Không khớp (hay gặp khi code bị gạch ngang): đọc thêm bản xóa gạch + tăng tương phản rồi bỏ phiếu
-    no_strike = remove_strike(crop)
-    for variant in (no_strike, _enhance(no_strike)):
-        try:
-            t, conf = _rec(variant)
-        except Exception:
-            continue
-        vote(t, max(conf, 0.1))
+    try:
+        vote(_rec(crop)[0], 0.5)
+    except Exception:
+        pass
 
     if not votes:
         return []
     k = 1
-    compact_len = len(_alnum(first_text))
-    if compact_len >= 16:
-        k = min(3, compact_len // 8)  # 1 dòng dính nhiều code
+    if max(longest) >= 16:
+        k = min(3, max(longest) // 8)  # 1 dòng dính nhiều code
     ranked = sorted(votes.items(), key=lambda kv: kv[1], reverse=True)
     return [c for c, _ in ranked[:k]]
 
@@ -1257,9 +1350,8 @@ class AutomationCoordinator:
         ep: Optional[int] = None,
     ) -> List[str]:
         """
-        Quét nhanh: 1 lần dò+đọc cả ảnh ở cỡ nhỏ, dòng nào rõ ràng thì nhập code ngay, không đọc lại.
-        Chỉ khi không ra code (và là ảnh, không phải khung video) mới quét lại ở độ phân giải cao hơn,
-        và chỉ đọc kỹ thêm những dòng còn nghi ngờ. `known` là code đã thấy trong cùng ảnh/video.
+        Dò nhanh vị trí các dòng chữ, rồi chỉ đọc kỹ (độ nét cao, đã xóa gạch ngang) đúng số dòng cần
+        = số TK đang chờ. Đủ code là dừng. Ảnh không ra code mới dò lại ở cỡ lớn hơn; khung video thì không.
         """
         loop = asyncio.get_running_loop()
         if ep is None:
@@ -1278,25 +1370,28 @@ class AutomationCoordinator:
             logger.info("Code %s sau %.2fs", fresh, time.monotonic() - start_ts)
             await self.add_codes(fresh)
 
-        sides = [FAST_SIDE]
-        if fallback and max(img.shape[:2]) > FAST_SIDE:
-            sides.append(min(BIG_SIDE, max(img.shape[:2])))
+        sides = [DET_SIDE]
+        if fallback and max(img.shape[:2]) > DET_SIDE:
+            sides.append(min(1280, max(img.shape[:2])))
 
-        saw_doubt = False
+        saw_candidates = False
         for side in sides:
             if stop():
                 break
-            up, sure, doubtful = await loop.run_in_executor(_ocr_pool, detect_lines, img, side)
+            t0 = time.monotonic()
+            up, items = await loop.run_in_executor(_ocr_pool, detect_lines, img, side)
             logger.info(
-                "Dò cỡ %dpx: %d code chắc, %d dòng nghi ngờ, sau %.2fs",
-                side, len(sure), len(doubtful), time.monotonic() - start_ts,
+                "Dò chữ cỡ %dpx: %d dòng ứng viên (%.2fs, tổng %.2fs)",
+                side, len(items), time.monotonic() - t0, time.monotonic() - start_ts,
             )
-            saw_doubt = saw_doubt or bool(doubtful)
-            await take(sure)
-            if stop():
-                break
-            if doubtful:
-                futs = [loop.run_in_executor(_ocr_pool, verify_line, up, box, txt) for box, txt in doubtful]
+            saw_candidates = saw_candidates or bool(items)
+            step = max(self.codes_needed(), OCR_WORKERS)
+            for i in range(0, len(items), step):
+                if stop():
+                    break
+                futs = [
+                    loop.run_in_executor(_ocr_pool, verify_line, up, box, txt) for box, txt in items[i : i + step]
+                ]
                 try:
                     for fut in asyncio.as_completed(futs):
                         try:
@@ -1309,11 +1404,11 @@ class AutomationCoordinator:
                             break
                 finally:
                     for f in futs:
-                        f.cancel()  # bỏ các dòng chưa kịp đọc
+                        f.cancel()
             if new:
-                break  # đã có code, không cần quét lại độ phân giải cao hơn
+                break
 
-        if not new and fallback and saw_doubt and not stop():
+        if not new and fallback and saw_candidates and not stop():
             try:
                 codes = await loop.run_in_executor(_ocr_pool, ocr_fallback, img)
             except Exception:
@@ -1533,7 +1628,7 @@ class AutomationCoordinator:
             except asyncio.QueueEmpty:
                 if self.active_scans <= 0:
                     return None
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.01)
 
     async def _tab_worker(
         self,
@@ -1551,38 +1646,52 @@ class AutomationCoordinator:
             item = await self._next_code()
             if item is None:
                 return
-            code, attempt = item
+            orig, attempt = item
+            code = orig
+            ep = self.cancel_epoch
 
             status, note = await self.web_pool.submit_fast(page, code, account)
+
+            # Web báo "Mã CODE sai" -> nhiều khả năng OCR nhầm ký tự giống nhau, thử các cách sửa
+            if status == "fail" and VARIANT_TRIES > 0 and is_wrong_code(note):
+                for v in code_variants(orig, VARIANT_TRIES):
+                    if self.cancel_epoch != ep:
+                        break
+                    s2, n2 = await self.web_pool.submit_fast(page, v, account)
+                    if s2 != "fail" or not is_wrong_code(n2):
+                        status, note, code = s2, n2, v
+                        break
+
             self.spawn(store.insert_scan_log(account, code, f"[{status}] {note}"))
 
             icon = {"success": "✅", "fail": "❌", "bad_account": "🚫"}.get(status, "⚠️")
-            self.spawn(self.notify_admin(f"{icon} {account} ← {code}\n{note}"))
+            fix = f"\n↪ OCR đọc {orig}, đã tự sửa ký tự nhầm" if code != orig else ""
+            self.spawn(self.notify_admin(f"{icon} {account} ← {code}\n{note}{fix}"))
 
             if status == "success":
-                self.used_codes.add(code)
-                self.queued_codes.discard(code)
+                self.used_codes.update((orig, code))
+                self.queued_codes.discard(orig)
                 self.acc_total = max(0, self.acc_total - 1)
                 stats["success"].append((account, code))
                 self.spawn(store.remove_account(account))
 
             elif status == "fail":
-                self.used_codes.add(code)
-                self.queued_codes.discard(code)
+                self.used_codes.update((orig, code))
+                self.queued_codes.discard(orig)
                 stats["fail"].append((account, code, note))
 
             elif status == "bad_account":
-                if code in self.queued_codes:  # chưa bị /huy thì chuyển code cho TK khác, TK giữ lại
-                    self.code_q.put_nowait((code, attempt))
+                if orig in self.queued_codes:  # chưa bị /huy thì chuyển code cho TK khác, TK giữ lại
+                    self.code_q.put_nowait((orig, attempt))
                 stats["bad_account"].append(account)
 
             else:
                 stats["error"].append((account, code, note))
-                if attempt < 1 and code in self.queued_codes:
-                    self.code_q.put_nowait((code, attempt + 1))
+                if attempt < 1 and orig in self.queued_codes:
+                    self.code_q.put_nowait((orig, attempt + 1))
                 else:
-                    self.used_codes.add(code)
-                    self.queued_codes.discard(code)
+                    self.used_codes.add(orig)
+                    self.queued_codes.discard(orig)
                 try:
                     await page.goto(self.web_pool.url, wait_until="domcontentloaded", timeout=30000)
                 except Exception:
