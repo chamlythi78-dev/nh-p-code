@@ -1,6 +1,5 @@
 import asyncio
 import functools
-import json
 import logging
 import os
 import re
@@ -1147,6 +1146,12 @@ class CodeWebPool:
     }
     """
 
+    # Dòng đỏ dưới ô xác minh: "Vui lòng xác minh Captcha  Thử lại"
+    _CAPTCHA_SENTINEL = "CAPTCHA_LOI"
+    _CAPTCHA_ERR_JS = r"""
+    () => /vui lòng xác minh captcha/i.test(((document.body && document.body.innerText) || '').normalize('NFC'))
+    """
+
     def __init__(self, url: str, kind: str, num_tabs: int, host: BrowserHost):
         self.url = url
         self.kind = kind
@@ -1161,7 +1166,6 @@ class CodeWebPool:
         self._busy: Set[int] = set()                       # tab đang nhập code (không được tải lại)
         self._refresh_task: Optional[asyncio.Task] = None
         self._dialogs: Dict[int, str] = {}                 # nội dung hộp thoại alert() của từng tab
-        self._resp: Dict[int, str] = {}                    # phản hồi API gần nhất của từng tab (sau khi bấm kiểm tra)
         self._dbg: Dict[int, str] = {}                     # chữ chẩn đoán khi không bắt được thông báo
         self.notify = None                                 # hàm gửi tin về admin (gắn từ bên ngoài)
 
@@ -1214,53 +1218,6 @@ class CodeWebPool:
                 pass
 
         page.on("dialog", lambda d: asyncio.ensure_future(on_dialog(d)))
-
-        async def on_resp(r) -> None:
-            # Lấy thẳng phản hồi API của trang (bỏ qua Cloudflare): đáng tin hơn việc dò popup trên giao diện
-            try:
-                req = r.request
-                if req.resource_type not in ("fetch", "xhr"):
-                    return
-                host = urlparse(r.url).hostname or ""
-                if "cloudflare" in host:
-                    return
-                low = r.url.lower()
-                if req.method not in ("POST", "PUT") and not ("code" in low or "check" in low):
-                    return
-                self._resp[id(page)] = f"{r.status} {(await r.text())[:600]}"
-            except Exception:
-                pass
-
-        page.on("response", lambda r: asyncio.ensure_future(on_resp(r)))
-
-    @staticmethod
-    def _api_message(raw: str) -> str:
-        status, _, body = raw.partition(" ")
-
-        def find(o):
-            if isinstance(o, dict):
-                for k in ("message", "msg", "error", "errorMessage", "detail", "description"):
-                    v = o.get(k)
-                    if isinstance(v, str) and v.strip():
-                        return v.strip()
-                for v in o.values():
-                    r = find(v)
-                    if r:
-                        return r
-            elif isinstance(o, list):
-                for v in o:
-                    r = find(v)
-                    if r:
-                        return r
-            return None
-
-        try:
-            m = find(json.loads(body))
-            if m:
-                return m
-        except Exception:
-            pass
-        return f"[API {status}] {body[:200]}"
 
     _V79_DBG_JS = r"""
     () => ({
@@ -1342,35 +1299,43 @@ class CodeWebPool:
         except Exception:
             return False
 
+    async def _click_retry(self, page: Page) -> bool:
+        """Bấm chữ «Thử lại» (nếu đang hiện)."""
+        try:
+            loc = page.get_by_text(re.compile(r"^\s*thử lại\s*$", re.I))
+            if await loc.count():
+                await loc.last.click(timeout=1500)
+                return True
+        except Exception:
+            pass
+        return False
+
     async def _submit_v79(self, page: Page, code: str, account: str) -> str:
-        """Nhập bằng thao tác thật của Playwright (gõ + bấm chuột), rồi chờ thông báo (popup / alert / chữ mới)."""
+        """Nhập code + TK, bấm KIỂM TRA NGAY, chờ popup (thường 1-3s) rồi trả về đúng chữ trong popup."""
         pid = id(page)
         self._dialogs.pop(pid, None)
         await page.evaluate(self._V79_CLOSE_JS)
         await self._fill_v79(page, code, account)
         before = await page.evaluate(self._V79_LINES_JS)
-        self._resp.pop(pid, None)
+        err_before = bool(await page.evaluate(self._CAPTCHA_ERR_JS))
         if not await self._click_v79(page):
             return "Không tìm thấy nút KIỂM TRA NGAY"
+
         t0 = time.monotonic()
-        resp: Optional[str] = None
-        resp_t = 0.0
-        while time.monotonic() - t0 < 15.0:
-            now = time.monotonic()
+        while time.monotonic() - t0 < 10.0:
+            el = time.monotonic() - t0
             d = self._dialogs.pop(pid, None)
             if d:
                 return d
-            t = await page.evaluate(self._V79_READ_JS, [before, now - t0 > 1.5])
+            t = await page.evaluate(self._V79_READ_JS, [before, el > 1.5])
             if t:
-                await page.evaluate(self._V79_CLOSE_JS)
+                await page.evaluate(self._V79_CLOSE_JS)  # bấm XÁC NHẬN
                 return str(t)
-            r = self._resp.pop(pid, None)
-            if r and resp is None:
-                resp, resp_t = r, now
-            if resp is not None and now - resp_t > 1.2:  # đã có phản hồi API mà popup không đọc được -> lấy chữ từ API
-                await page.evaluate(self._V79_CLOSE_JS)
-                return self._api_message(resp)
+            # web đòi xác minh captcha lại (dòng đỏ mới xuất hiện, hoặc còn nguyên sau 2s)
+            if await page.evaluate(self._CAPTCHA_ERR_JS) and (not err_before or el > 2.0) and el > 0.3:
+                return self._CAPTCHA_SENTINEL
             await asyncio.sleep(0.05)
+
         try:  # không thấy gì: ghi lại giá trị 2 ô, token CF và chữ trên trang (chữ thôi, không chụp ảnh)
             i = await page.evaluate(self._V79_DBG_JS)
             self._dbg[pid] = f" | ô nhập: {i.get('c')} | token CF: {i.get('tok')} ký tự | chữ trên trang: {i.get('t')}"
@@ -1429,13 +1394,13 @@ class CodeWebPool:
             pass
 
     async def _verify_all(self, reason: str) -> None:
-        """Cho từng tab tự xác minh (bấm ô nếu cần) rồi báo admin tab nào đã xác minh thành công."""
+        """Cho từng tab tự xác minh (bấm ô / «Thử lại» nếu cần) rồi báo admin tab nào đã xác minh thành công."""
         pages = [p for p in self._pages if not p.is_closed()]
 
         async def one(i: int, p: Page):
             if id(p) in self._busy:
                 return i, None
-            return i, await self._wait_turnstile(p, timeout=40.0)
+            return i, await self._wait_turnstile(p, timeout=90.0)
 
         res = await asyncio.gather(*[one(i + 1, p) for i, p in enumerate(pages)], return_exceptions=True)
         lines = []
@@ -1450,17 +1415,25 @@ class CodeWebPool:
             except Exception:
                 pass
 
-    async def _wait_turnstile(self, page: Page, timeout: float = 20.0) -> bool:
-        """Chờ Cloudflare xác minh xong (có token). Tab được mở sẵn nên thường đã xong từ trước."""
-        t_start = time.monotonic()
-        deadline = t_start + timeout
-        last_click = 0.0
-        while time.monotonic() < deadline:
+    async def _wait_turnstile(self, page: Page, timeout: float = 60.0) -> bool:
+        """
+        Lặp tới khi Cloudflare xác minh xong (có token / ô hiện 'Thành công'):
+          - thấy dòng đỏ 'Vui lòng xác minh Captcha' -> bấm «Thử lại»
+          - thấy ô vuông 'Xác minh bạn là con người' chưa tick -> bấm vào ô
+          - quá lâu không được -> tải lại trang 1 lần rồi tiếp tục
+        """
+        t0 = time.monotonic()
+        last_click = last_retry = 0.0
+        reloaded = False
+        while time.monotonic() - t0 < timeout:
             try:
                 st = await page.evaluate(self._TS_TOKEN_JS)
+                err = await page.evaluate(self._CAPTCHA_ERR_JS)
             except Exception:
                 return False
-            if not st.get("has") or st.get("token"):
+            if st.get("token"):
+                return True
+            if not st.get("has") and not err:
                 return True
             try:  # ô Cloudflare hiện "Thành công!" cũng tính là đã xác minh
                 ft = await page.frame_locator('iframe[src*="challenges.cloudflare.com"]').locator("body").inner_text(timeout=300)
@@ -1468,10 +1441,22 @@ class CodeWebPool:
                     return True
             except Exception:
                 pass
+
             now = time.monotonic()
-            if now - last_click > 4.0 and now - t_start > 3.0:  # tự xác minh không được -> bấm ô «Xác minh bạn là con người»
+            if err and now - last_retry > 2.5:
+                last_retry = now
+                if await self._click_retry(page):
+                    await asyncio.sleep(0.6)
+                    continue
+            if now - t0 > 1.0 and now - last_click > 2.0:
                 last_click = now
                 await self._click_turnstile(page)
+            if not reloaded and now - t0 > 25.0:
+                reloaded = True
+                try:
+                    await page.reload(wait_until="domcontentloaded", timeout=30000)
+                except Exception:
+                    pass
             await asyncio.sleep(0.15)
         return False
 
@@ -1490,28 +1475,26 @@ class CodeWebPool:
                 return "error", "Tab đã bị đóng."
             if not self._on_site(page):
                 await page.goto(self.url, wait_until="domcontentloaded", timeout=30000)
-            verified = True
-            if self.kind == "v79":
-                # Chỉ nhập code khi Cloudflare báo "Thành công!". Chưa xong thì tải lại tab 1 lần để xác minh lại.
-                verified = await self._wait_turnstile(page)
-                if not verified:
-                    try:
-                        await page.reload(wait_until="domcontentloaded", timeout=30000)
-                    except Exception:
-                        await page.goto(self.url, wait_until="domcontentloaded", timeout=30000)
-                    verified = await self._wait_turnstile(page, timeout=25.0)
-                if not verified:
-                    return "error", "Cloudflare chưa báo «Thành công» nên CHƯA nhập code (tab sẽ thử xác minh lại)."
-            if self.kind == "v79":
-                note = await self._submit_v79(page, code, account)
-            else:
+
+            if self.kind != "v79":
                 note = await page.evaluate(self._js, [code, account])
-            if self.kind == "v79":
+                if not note:
+                    return "error", "Không bắt được thông báo (hết thời gian chờ)."
+                return classify_result(note), note
+
+            # V79: chỉ nhập khi ĐÃ xác minh; web đòi captcha lại thì xác minh rồi nhập lại tối đa 4 lần
+            for _attempt in range(4):
+                if not await self._wait_turnstile(page, timeout=60.0):
+                    return "error", "Cloudflare chưa xác minh được (đã thử bấm ô + «Thử lại») nên CHƯA nhập code."
+                note = await self._submit_v79(page, code, account)
                 await self._reset_turnstile(page)
-            if not note:
-                extra = "" if verified else " (Cloudflare chưa xác minh xong)"
-                return "error", "Không bắt được thông báo (hết thời gian chờ)." + extra + self._dbg.pop(id(page), "")
-            return classify_result(note), note
+                if note == self._CAPTCHA_SENTINEL or (note and re.search(r"captcha", note, re.I)):
+                    await self._click_retry(page)
+                    continue
+                if not note:
+                    return "error", "Không bắt được thông báo (hết thời gian chờ)." + self._dbg.pop(id(page), "")
+                return classify_result(note), note
+            return "error", "Web liên tục đòi xác minh Captcha, đã thử 4 lần."
         except Exception as exc:
             return "error", f"Lỗi thao tác trình duyệt: {exc}"
         finally:
